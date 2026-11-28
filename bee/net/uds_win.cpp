@@ -26,7 +26,11 @@ namespace bee::net::socket {
 #    pragma warning(push)
 #    pragma warning(disable : 4996)
 #endif
-            return _wfopen(wtf8::u2w(filename).c_str(), mode);
+            auto wfilename = wtf8::u2w(filename);
+            if (!wfilename) {
+                return nullptr;
+            }
+            return _wfopen(wfilename->c_str(), mode);
 #if defined(_MSC_VER)
 #    pragma warning(pop)
 #endif

@@ -268,7 +268,9 @@ namespace bee::net::socket {
             auto [type, path] = ep.get_unix();
             if (type == un_format::pathname) {
 #if defined(_WIN32)
-                ::DeleteFileW(wtf8::u2w(path).c_str());
+                if (auto wpath = wtf8::u2w(path)) {
+                    ::DeleteFileW(wpath->c_str());
+                }
 #else
                 ::unlink(path.data());
 #endif

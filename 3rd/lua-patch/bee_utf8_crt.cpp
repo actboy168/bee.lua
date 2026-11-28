@@ -3,20 +3,18 @@
 #        define _CRT_SECURE_NO_WARNINGS
 #    endif
 
-#    if defined(_MSV_VER)
-#        define BEE_USE_CRT_S 1
-#    endif
-
 #    include "bee_utf8_crt.h"
 
 #    include <Windows.h>
 #    include <bee/utility/dynarray.h>
 #    include <bee/win/cwtf8.h>
+#    include <errno.h>
 #    include <io.h>
 
 #    include <array>
 #    include <atomic>
 #    include <cassert>
+#    include <optional>
 #    include <string>
 #    include <string_view>
 
@@ -47,17 +45,24 @@ namespace {
         }
         std::atomic<bool> l = { false };
     };
-    std::wstring u2w(std::string_view str) noexcept {
+    std::optional<std::wstring> u2w(std::string_view str) noexcept {
         if (str.empty()) {
-            return L"";
+            return std::wstring {};
         }
         size_t wlen = wtf8_to_utf16_length(str.data(), str.size());
         if (wlen == (size_t)-1) {
-            return L"";
+            return std::nullopt;
         }
         std::wstring wresult(wlen, L'\0');
         wtf8_to_utf16(str.data(), str.size(), wresult.data(), wlen);
         return wresult;
+    }
+
+    std::optional<std::wstring> u2w(const char* str) noexcept {
+        if (str == nullptr) {
+            return std::nullopt;
+        }
+        return u2w(std::string_view(str));
     }
 
     template <size_t N>
@@ -75,63 +80,86 @@ namespace {
 static spinlock getenv_lock;
 static ringbuff<64> getenv_rets;
 
-#    define U2W(s) u2w(s).c_str()
-
 FILE* __cdecl utf8_fopen(const char* filename, const char* mode) {
-    return _wfopen(U2W(filename), U2W(mode));
+    auto wfilename = u2w(filename);
+    auto wmode     = u2w(mode);
+    if (!wfilename || !wmode) {
+        errno = EINVAL;
+        return NULL;
+    }
+    return _wfopen(wfilename->c_str(), wmode->c_str());
 }
 
 FILE* __cdecl utf8_freopen(const char* filename, const char* mode, FILE* stream) {
-    return _wfreopen(U2W(filename), U2W(mode), stream);
+    auto wfilename = u2w(filename);
+    auto wmode     = u2w(mode);
+    if (!wfilename || !wmode) {
+        fclose(stream); // freopen closes the stream even when it fails
+        errno = EINVAL;
+        return NULL;
+    }
+    return _wfreopen(wfilename->c_str(), wmode->c_str(), stream);
 }
 
 FILE* __cdecl utf8_popen(const char* command, const char* type) {
-    return _wpopen(U2W(command), U2W(type));
+    auto wcommand = u2w(command);
+    auto wtype    = u2w(type);
+    if (!wcommand || !wtype) {
+        errno = EINVAL;
+        return NULL;
+    }
+    return _wpopen(wcommand->c_str(), wtype->c_str());
 }
 
 int __cdecl utf8_system(const char* command) {
-    return _wsystem(U2W(command));
+    if (command == NULL) {
+        return _wsystem(NULL);
+    }
+    auto wcommand = u2w(command);
+    if (!wcommand) {
+        errno = EINVAL;
+        return -1;
+    }
+    return _wsystem(wcommand->c_str());
 }
 
 int __cdecl utf8_remove(const char* filename) {
-    return _wremove(U2W(filename));
+    auto wfilename = u2w(filename);
+    if (!wfilename) {
+        errno = EINVAL;
+        return -1;
+    }
+    return _wremove(wfilename->c_str());
 }
 
 int __cdecl utf8_rename(const char* oldfilename, const char* newfilename) {
-    return _wrename(U2W(oldfilename), U2W(newfilename));
+    auto woldfilename = u2w(oldfilename);
+    auto wnewfilename = u2w(newfilename);
+    if (!woldfilename || !wnewfilename) {
+        errno = EINVAL;
+        return -1;
+    }
+    return _wrename(woldfilename->c_str(), wnewfilename->c_str());
 }
 
 char* __cdecl utf8_getenv(const char* varname) {
-#    if defined(BEE_USE_CRT_S)
-    wchar_t* wstr;
-    size_t wlen;
-    errno_t err = _wdupenv_s(&wstr, &wlen, U2W(varname));
-    if (err) {
+    auto wvarname = u2w(varname);
+    if (!wvarname) {
+        errno = EINVAL;
         return NULL;
     }
-    if (!wstr || !wlen) {
-        return NULL;
-    }
-#    else
-    wchar_t* wstr = _wgetenv(U2W(varname));
+    wchar_t* wstr = _wgetenv(wvarname->c_str());
     if (!wstr) {
         return NULL;
     }
     size_t wlen = wcslen(wstr);
-#    endif
-    size_t len = wtf8_from_utf16_length(wstr, wlen);
-    char* str  = (char*)malloc(len + 1);
+    size_t len  = wtf8_from_utf16_length(wstr, wlen);
+    char* str   = (char*)malloc(len + 1);
     if (!str) {
-#    if defined(BEE_USE_CRT_S)
-        free(wstr);
-#    endif
         return NULL;
     }
     wtf8_from_utf16(wstr, wlen, str, len);
     str[len] = '\0';
-#    if defined(BEE_USE_CRT_S)
-    free(wstr);
-#    endif
 
     spinlock::guard _(getenv_lock);
     getenv_rets.push(str);
@@ -154,7 +182,12 @@ char* __cdecl utf8_tmpnam(char* buffer) {
 }
 
 void* __stdcall utf8_LoadLibraryExA(const char* filename, void* file, unsigned long flags) {
-    return LoadLibraryExW(U2W(filename), file, flags);
+    auto wfilename = u2w(filename);
+    if (!wfilename) {
+        SetLastError(ERROR_INVALID_PARAMETER);
+        return NULL;
+    }
+    return LoadLibraryExW(wfilename->c_str(), file, flags);
 }
 
 unsigned long __stdcall utf8_GetModuleFileNameA(void* module, char* filename, unsigned long size) {
@@ -164,9 +197,8 @@ unsigned long __stdcall utf8_GetModuleFileNameA(void* module, char* filename, un
         return 0;
     }
     size_t len = wtf8_from_utf16_length(tmp, tmplen);
-    if (len > size) {
-        // TODO: impl ERROR_INSUFFICIENT_BUFFER
-        SetLastError(ERROR_NOT_ENOUGH_MEMORY);
+    if (len >= size) {
+        SetLastError(ERROR_INSUFFICIENT_BUFFER);
         return 0;
     }
     wtf8_from_utf16(tmp, tmplen, filename, len);
@@ -189,8 +221,8 @@ unsigned long __stdcall utf8_FormatMessageA(
         return 0;
     }
     size_t len = wtf8_from_utf16_length(tmp, tmplen);
-    if (len > nSize) {
-        SetLastError(ERROR_NOT_ENOUGH_MEMORY);
+    if (len >= nSize) {
+        SetLastError(ERROR_INSUFFICIENT_BUFFER);
         return 0;
     }
     wtf8_from_utf16(tmp, tmplen, lpBuffer, len);
@@ -201,9 +233,8 @@ unsigned long __stdcall utf8_FormatMessageA(
 static void ConsoleWrite(FILE* stream, std::string_view str) {
     HANDLE handle = (HANDLE)_get_osfhandle(_fileno(stream));
     if (FILE_TYPE_CHAR == GetFileType(handle)) {
-        auto r = u2w(str);
-        if (!r.empty()) {
-            if (WriteConsoleW(handle, r.data(), (DWORD)r.size(), NULL, NULL)) {
+        if (auto r = u2w(str); r && !r->empty()) {
+            if (WriteConsoleW(handle, r->data(), (DWORD)r->size(), NULL, NULL)) {
                 return;
             }
         }

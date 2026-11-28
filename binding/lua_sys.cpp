@@ -32,6 +32,9 @@ namespace bee::lua_sys {
 
     static int filelock(lua_State* L) {
         path_view_ref path(L, 1);
+        if (path.error() != path_error::none) {
+            luaL_argerror(L, 1, path_error_message(path.error()));
+        }
         auto fd = file_handle::lock(path);
         if (!fd) {
             return lua::return_sys_error(L, "filelock");
@@ -48,6 +51,9 @@ namespace bee::lua_sys {
 
     static int fullpath(lua_State* L) {
         path_view_ref path(L, 1);
+        if (path.error() != path_error::none) {
+            luaL_argerror(L, 1, path_error_message(path.error()));
+        }
         auto fd = file_handle::open_link(path);
         if (!fd) {
             return lua::return_sys_error(L, "fullpath");

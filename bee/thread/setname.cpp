@@ -47,7 +47,9 @@ namespace bee {
         using SetThreadDescriptionProc = HRESULT(WINAPI*)(HANDLE, PCWSTR);
         if (HMODULE kernel32 = GetModuleHandleW(L"kernel32.dll")) {
             if (SetThreadDescriptionProc SetThreadDescription = (SetThreadDescriptionProc)GetProcAddress(kernel32, "SetThreadDescription")) {
-                SetThreadDescription(GetCurrentThread(), wtf8::u2w(name).c_str());
+                if (auto wname = wtf8::u2w(name); wname) {
+                    SetThreadDescription(GetCurrentThread(), wname->c_str());
+                }
             }
         }
 #    if defined(_MSC_VER)

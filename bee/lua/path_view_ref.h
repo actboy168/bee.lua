@@ -1,15 +1,14 @@
 #pragma once
 
 #include <bee/lua/binding.h>
+#include <bee/lua/path_check.h>
 #include <bee/lua/udata.h>
 #include <bee/nonstd/filesystem.h>
 #include <bee/utility/path_view.h>
 
-#if defined(_WIN32)
-#    include <bee/win/wtf8.h>
-#endif
-
 #include <lua.hpp>
+
+#include <cassert>
 
 namespace bee {
     class path_view_ref {
@@ -17,24 +16,44 @@ namespace bee {
         path_view_ref() noexcept = default;
         path_view_ref(lua_State* L, int idx) {
             if (lua_type(L, idx) == LUA_TSTRING) {
+                auto str = lua::checkstrview(L, idx);
 #if defined(_WIN32)
-                str  = wtf8::u2w(lua::checkstrview(L, idx));
-                view = str;
+                if (auto e = check_path(str, str_); e != path_error::none) {
+                    error_ = e;
+                }
 #else
-                view = lua::checkstrview(L, idx);
+                if (auto e = check_path(str); e != path_error::none) {
+                    error_ = e;
+                    return;
+                }
+                view_ = str;
 #endif
             } else {
-                view = lua::checkudata<fs::path>(L, idx).native();
+#if defined(_WIN32)
+                str_ = lua::checkudata<fs::path>(L, idx).native();
+#else
+                view_ = lua::checkudata<fs::path>(L, idx).native();
+#endif
             }
         }
         operator path_view() const noexcept {
-            return view;
+            assert(error_ == path_error::none);
+#if defined(_WIN32)
+            return str_;
+#else
+            return view_;
+#endif
+        }
+        path_error error() const noexcept {
+            return error_;
         }
 
     private:
 #if defined(_WIN32)
-        std::wstring str;
+        std::wstring str_;
+#else
+        path_view view_;
 #endif
-        path_view view;
+        path_error error_ = path_error::none;
     };
 }

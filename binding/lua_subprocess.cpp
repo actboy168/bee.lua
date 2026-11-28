@@ -12,6 +12,7 @@
 
 #include <optional>
 #include <string>
+#include <utility>
 
 #if defined(_WIN32)
 #    include <Windows.h>
@@ -188,18 +189,21 @@ namespace bee::lua_subprocess {
     }
 
     namespace spawn {
-        static path_view_ref cast_cwd(lua_State* L) {
+        static bool cast_cwd(lua_State* L, path_view_ref& cwd, std::string& err) {
             lua_getfield(L, 1, "cwd");
             switch (lua_type(L, -1)) {
             case LUA_TSTRING:
-            case LUA_TUSERDATA: {
-                auto str = path_view_ref(L, -1);
+            case LUA_TUSERDATA:
+                cwd = path_view_ref(L, -1);
                 lua_pop(L, 1);
-                return str;
-            }
+                if (cwd.error() != path_error::none) {
+                    err = cwd.error() == path_error::contains_nul ? "cwd contains NUL" : "invalid UTF-8 in cwd";
+                    return false;
+                }
+                return true;
             default:
                 lua_pop(L, 1);
-                return {};
+                return true;
             }
         }
 
@@ -312,14 +316,10 @@ namespace bee::lua_subprocess {
                 }
             }
             lua_pop(L, 1);
-#if defined(_WIN32)
-            if (!builder.valid()) {
-                err = "invalid UTF-8 in environment variable '";
-                err += builder.invalid_key();
-                err += "'";
+            if (auto msg = builder.error_message(); msg) {
+                err = std::move(*msg);
                 return false;
             }
-#endif
             self.env(builder.release());
             return true;
         }
@@ -380,11 +380,18 @@ namespace bee::lua_subprocess {
             luaL_checktype(L, 1, LUA_TTABLE);
             subprocess::spawn spawn;
             subprocess::args_t args = cast_args(L);
+            if (auto msg = args.error_message(); msg) {
+                return lua::return_error(L, *msg);
+            }
             if (args.size() == 0) {
                 return lua::return_error(L, "no process");
             }
 
-            auto cwd = cast_cwd(L);
+            path_view_ref cwd;
+            std::string cwd_err;
+            if (!cast_cwd(L, cwd, cwd_err)) {
+                return lua::return_error(L, cwd_err);
+            }
             std::string env_err;
             if (!cast_env(L, spawn, env_err)) {
                 return lua::return_error(L, env_err);

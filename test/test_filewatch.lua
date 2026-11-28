@@ -1,4 +1,5 @@
 local lt = require "ltest"
+local platform = require "bee.platform"
 local filewatch = require "bee.filewatch"
 local fs = require "bee.filesystem"
 local thread = require "bee.thread"
@@ -94,4 +95,12 @@ function test_fw:test_symlink()
     fw:set_follow_symlinks(true)
     fw:add(root:string())
     pcall(fs.remove_all, root)
+end
+
+function test_fw:test_invalid_path()
+    local fw = filewatch.create()
+    lt.assertError(fw.add, fw, "a\0b")
+    if platform.os == "windows" then
+        lt.assertError(fw.add, fw, "\xFF")
+    end
 end

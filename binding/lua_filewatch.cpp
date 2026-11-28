@@ -1,14 +1,11 @@
 #include <bee/filewatch.h>
 #include <bee/lua/binding.h>
 #include <bee/lua/module.h>
+#include <bee/lua/path_check.h>
 #include <bee/lua/udata.h>
 #include <bee/lua/error.h>
 #include <bee/nonstd/filesystem.h>
 #include <bee/nonstd/unreachable.h>
-
-#if defined(_WIN32)
-#    include <bee/win/wtf8.h>
-#endif
 
 namespace bee::lua_filewatch {
     static filewatch::watch& to(lua_State* L, int idx) {
@@ -26,8 +23,15 @@ namespace bee::lua_filewatch {
         auto& self   = to(L, 1);
         auto pathstr = lua::checkstrview(L, 2);
 #if defined(_WIN32)
-        fs::path path { wtf8::u2w(pathstr) };
+        std::wstring wpath;
+        if (auto e = check_path(pathstr, wpath); e != path_error::none) {
+            luaL_argerror(L, 2, path_error_message(e));
+        }
+        fs::path path { wpath };
 #else
+        if (auto e = check_path(pathstr); e != path_error::none) {
+            luaL_argerror(L, 2, path_error_message(e));
+        }
         fs::path path { std::string { pathstr.data(), pathstr.size() } };
 #endif
         std::error_code ec;

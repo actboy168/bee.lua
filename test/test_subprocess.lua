@@ -320,23 +320,74 @@ function test_subprocess:test_env()
     test_env([[os.getenv "BEE_TEST_ENV_1" == nil]], { BEE_TEST_ENV_1 = false })
 end
 
+local function spawn_with_env(env)
+    return subprocess.spawn {
+        "cmd", "/c", "exit 0",
+        searchPath = true,
+        env = env,
+    }
+end
+
+function test_subprocess:test_env_invalid_name()
+    local process, err = spawn_with_env { ["A=B"] = "x" }
+    lt.assertIsNil(process)
+    lt.assertTrue(err ~= nil and err:find("'='", 1, true) ~= nil, err)
+
+    local process_nul, err_nul = spawn_with_env { ["A\0B"] = "x" }
+    lt.assertIsNil(process_nul)
+    lt.assertTrue(err_nul ~= nil and err_nul:find("NUL", 1, true) ~= nil, err_nul)
+end
+
+function test_subprocess:test_env_invalid_value()
+    local process, err = spawn_with_env { BEE_TEST = "a\0b" }
+    lt.assertIsNil(process)
+    lt.assertTrue(err ~= nil and err:find("NUL", 1, true) ~= nil and err:find("BEE_TEST", 1, true) ~= nil, err)
+end
+
+function test_subprocess:test_args_contains_nul()
+    local process, err = subprocess.spawn {
+        "cmd", "/c", "exit 0", "a\0b",
+        searchPath = true,
+    }
+    lt.assertIsNil(process)
+    lt.assertTrue(err ~= nil and err:find("NUL", 1, true) ~= nil, err)
+end
+
 if platform.os == "windows" then
     function test_subprocess:test_env_invalid_utf8()
+        local process, err = spawn_with_env { BEE_TEST = "\xD6\xD0" }
+        lt.assertIsNil(process)
+        lt.assertTrue(err ~= nil and err:find("value", 1, true) ~= nil and err:find("BEE_TEST", 1, true) ~= nil, err)
+
+        local process_key, err_key = spawn_with_env { ["\xFF"] = "x" }
+        lt.assertIsNil(process_key)
+        lt.assertTrue(err_key ~= nil and err_key:find("name", 1, true) ~= nil, err_key)
+    end
+
+    function test_subprocess:test_env_overlong_nul()
+        -- overlong encoding of U+0000 must be rejected as invalid UTF-8
+        local process, err = spawn_with_env { BEE_TEST = "\xE0\x80\x80" }
+        lt.assertIsNil(process)
+        lt.assertTrue(err ~= nil and err:find("UTF-8", 1, true) ~= nil, err)
+    end
+
+    function test_subprocess:test_args_invalid_utf8()
+        local process, err = subprocess.spawn {
+            "cmd", "/c", "exit 0", "\xFF",
+            searchPath = true,
+        }
+        lt.assertIsNil(process)
+        lt.assertTrue(err ~= nil and err:find("argument", 1, true) ~= nil, err)
+    end
+
+    function test_subprocess:test_cwd_invalid_utf8()
         local process, err = subprocess.spawn {
             "cmd", "/c", "exit 0",
             searchPath = true,
-            env = { BEE_TEST = "\xD6\xD0" },
+            cwd = "\xFF",
         }
         lt.assertIsNil(process)
-        lt.assertTrue(err ~= nil and err:find("BEE_TEST", 1, true) ~= nil, err)
-
-        local process_key, err_key = subprocess.spawn {
-            "cmd", "/c", "exit 0",
-            searchPath = true,
-            env = { ["\xFF"] = "x" },
-        }
-        lt.assertIsNil(process_key)
-        lt.assertTrue(err_key ~= nil, err_key)
+        lt.assertTrue(err ~= nil and err:find("cwd", 1, true) ~= nil, err)
     end
 
     function test_subprocess:test_env_valid_utf8()
@@ -346,6 +397,16 @@ if platform.os == "windows" then
         )
         safe_exit(process)
     end
+end
+
+function test_subprocess:test_cwd_invalid_path()
+    local process, err = subprocess.spawn {
+        "cmd", "/c", "exit 0",
+        searchPath = true,
+        cwd = "a\0b",
+    }
+    lt.assertIsNil(process)
+    lt.assertTrue(err ~= nil and err:find("NUL", 1, true) ~= nil, err)
 end
 
 function test_subprocess:test_args()

@@ -61,10 +61,13 @@ namespace bee::crash {
     handler::handler(const char* dump_path) noexcept {
         handler* expected = nullptr;
         if (handler_.compare_exchange_strong(expected, this)) {
-            if (dump_path[0] == '-' && dump_path[1] == '\0') {
+            if (dump_path[0] == '\0' || (dump_path[0] == '-' && dump_path[1] == '\0')) {
                 dump_path_[0] = L'\0';
+            } else if (auto dir = wtf8::u2w(dump_path); dir) {
+                _snwprintf_s(dump_path_, sizeof(dump_path_) / sizeof(dump_path_[0]), _TRUNCATE, L"%s/crash_%s.log", dir->c_str(), wnanoid().c_str());
             } else {
-                _snwprintf_s(dump_path_, sizeof(dump_path_) / sizeof(dump_path_[0]), _TRUNCATE, L"%s/crash_%s.log", wtf8::u2w(dump_path).c_str(), wnanoid().c_str());
+                // Invalid UTF-8: disable the handler instead of writing "/crash_*.log" to the drive root.
+                dump_path_[0] = L'\0';
             }
             DWORD thread_id;
             thread_ = CreateThread(NULL, kHandlerThreadInitialStackSize, thread_func, this, 0, &thread_id);

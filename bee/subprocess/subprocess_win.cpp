@@ -14,11 +14,43 @@
 #define SIGKILL 9
 
 namespace bee::subprocess {
+    void args_t::mark_error(size_t index, arg_error e) noexcept {
+        if (error_ == arg_error::none) {
+            error_       = e;
+            error_index_ = index;
+        }
+    }
+
     void args_t::push(std::string_view v) noexcept {
-        data_.emplace_back(wtf8::u2w(v));
+        auto w = wtf8::u2w(v);
+        if (!w) {
+            mark_error(data_.size(), arg_error::invalid_utf8);
+            return;
+        }
+        if (w->find(L'\0') != std::wstring::npos) {
+            mark_error(data_.size(), arg_error::contains_nul);
+            return;
+        }
+        data_.emplace_back(std::move(*w));
     }
     void args_t::push(const std::wstring& v) noexcept {
+        if (v.find(L'\0') != std::wstring::npos) {
+            mark_error(data_.size(), arg_error::contains_nul);
+            return;
+        }
         data_.emplace_back(v);
+    }
+
+    std::optional<std::string> args_t::error_message() const {
+        switch (error_) {
+        case arg_error::none:
+            return std::nullopt;
+        case arg_error::invalid_utf8:
+            return "invalid UTF-8 in argument #" + std::to_string(error_index_ + 1);
+        case arg_error::contains_nul:
+            return "argument #" + std::to_string(error_index_ + 1) + " contains NUL";
+        }
+        return std::nullopt;
     }
 
     template <class char_t>
@@ -142,26 +174,71 @@ namespace bee::subprocess {
         return res.string();
     }
 
+    void envbuilder::mark_error(std::string_view key, env_error e) noexcept {
+        if (error_ == env_error::none) {
+            error_     = e;
+            error_key_ = std::string(key);
+        }
+    }
+
+    std::optional<std::string> envbuilder::error_message() const {
+        switch (error_) {
+        case env_error::none:
+            return std::nullopt;
+        case env_error::key_invalid_utf8:
+            return "invalid UTF-8 in environment variable name";
+        case env_error::key_contains_nul:
+            return "environment variable name contains NUL";
+        case env_error::key_contains_eq:
+            return "environment variable name contains '='";
+        case env_error::value_invalid_utf8:
+            return "invalid UTF-8 in value of environment variable '" + error_key_ + "'";
+        case env_error::value_contains_nul:
+            return "value of environment variable '" + error_key_ + "' contains NUL";
+        }
+        return std::nullopt;
+    }
+
+    static env_error check_key(std::wstring_view key) noexcept {
+        if (key.find(L'\0') != std::wstring_view::npos) {
+            return env_error::key_contains_nul;
+        }
+        if (key.find(L'=') != std::wstring_view::npos) {
+            return env_error::key_contains_eq;
+        }
+        return env_error::none;
+    }
+
     void envbuilder::set(std::string_view key, std::string_view value) noexcept {
-        auto wkey   = wtf8::u2w_checked(key);
-        auto wvalue = wtf8::u2w_checked(value);
-        if (!wkey || !wvalue) {
-            if (!invalid_) {
-                invalid_     = true;
-                invalid_key_ = std::string(key);
-            }
+        auto wkey = wtf8::u2w(key);
+        if (!wkey) {
+            mark_error(key, env_error::key_invalid_utf8);
+            return;
+        }
+        if (auto e = check_key(*wkey); e != env_error::none) {
+            mark_error(key, e);
+            return;
+        }
+        auto wvalue = wtf8::u2w(value);
+        if (!wvalue) {
+            mark_error(key, env_error::value_invalid_utf8);
+            return;
+        }
+        if (wvalue->find(L'\0') != std::wstring::npos) {
+            mark_error(key, env_error::value_contains_nul);
             return;
         }
         set_env_[std::move(*wkey)] = std::move(*wvalue);
     }
 
     void envbuilder::del(std::string_view key) noexcept {
-        auto wkey = wtf8::u2w_checked(key);
+        auto wkey = wtf8::u2w(key);
         if (!wkey) {
-            if (!invalid_) {
-                invalid_     = true;
-                invalid_key_ = std::string(key);
-            }
+            mark_error(key, env_error::key_invalid_utf8);
+            return;
+        }
+        if (auto e = check_key(*wkey); e != env_error::none) {
+            mark_error(key, e);
             return;
         }
         set_env_[std::move(*wkey)] = std::nullopt;

@@ -3,6 +3,7 @@
 #include <bee/lua/error.h>
 #include <bee/lua/file.h>
 #include <bee/lua/module.h>
+#include <bee/lua/path_check.h>
 #include <bee/win/file_holders.h>
 #include <bee/win/unicode.h>
 #include <bee/win/wtf8.h>
@@ -53,9 +54,12 @@ namespace bee::lua_windows {
         if (!p || !p->closef || !p->f) {
             return lua::return_error(L, "bad file descriptor");
         }
+        if (!msg) {
+            return lua::return_error(L, "invalid UTF-8 in msg");
+        }
         HANDLE handle = (HANDLE)_get_osfhandle(_fileno(p->f));
         DWORD written = 0;
-        BOOL ok       = WriteConsoleW(handle, (void*)msg.c_str(), (DWORD)msg.size(), &written, NULL);
+        BOOL ok       = WriteConsoleW(handle, (void*)msg->c_str(), (DWORD)msg->size(), &written, NULL);
         if (!ok) {
             return lua::return_sys_error(L, "write_console");
         }
@@ -86,8 +90,12 @@ namespace bee::lua_windows {
     }
 
     static int find_file_holders(lua_State* L) {
-        auto filepath = wtf8::u2w(lua::checkstrview(L, 1));
-        auto holders  = bee::win::find_file_holders(filepath);
+        auto pathstr = lua::checkstrview(L, 1);
+        std::wstring filepath;
+        if (auto e = check_path(pathstr, filepath); e != path_error::none) {
+            luaL_argerror(L, 1, path_error_message(e));
+        }
+        auto holders = bee::win::find_file_holders(filepath);
         lua_createtable(L, (int)holders.size(), 0);
         int index = 1;
         for (auto pid : holders) {

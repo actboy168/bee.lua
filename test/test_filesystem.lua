@@ -860,3 +860,16 @@ function test_fs:test_file_size()
     lt.assertEquals(fs.file_size "temp1.txt", 10)
     fs.remove_all "temp1.txt"
 end
+
+function test_fs:test_invalid_path()
+    -- NUL is not allowed in any path
+    lt.assertError(fs.path, "a\0b")
+    lt.assertError(fs.exists, "a\0b")
+    lt.assertError(fs.remove, "a\0b")
+    if isWindows then
+        -- Windows paths additionally have to be valid UTF-8
+        lt.assertError(fs.path, "\xFF")
+        lt.assertError(fs.exists, "\xFF")
+        lt.assertError(fs.remove, "\xFF")
+    end
+end

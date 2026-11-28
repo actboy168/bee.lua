@@ -37,6 +37,10 @@ function test_lua:test_protected_call_unwind()
     end
 end
 
+function test_lua:test_os_execute_no_args()
+    lt.assertEquals(type(os.execute()), "boolean")
+end
+
 function test_lua:test_next()
     local t = {}
     for i = 1, 26 do

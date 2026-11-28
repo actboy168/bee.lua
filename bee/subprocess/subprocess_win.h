@@ -34,24 +34,29 @@ namespace bee::subprocess {
         eNew,
         eDetached,
     };
+    enum class env_error {
+        none,
+        key_invalid_utf8,
+        key_contains_nul,
+        key_contains_eq,
+        value_invalid_utf8,
+        value_contains_nul,
+    };
+
     class envbuilder {
     public:
         void set(std::string_view key, std::string_view value) noexcept;
         void del(std::string_view key) noexcept;
         environment release() noexcept;
-
-        bool valid() const noexcept {
-            return !invalid_;
-        }
-        std::string_view invalid_key() const noexcept {
-            return invalid_key_;
-        }
+        std::optional<std::string> error_message() const;
 
     private:
+        void mark_error(std::string_view key, env_error e) noexcept;
+
         using less = ignore_case::less<std::wstring>;
         std::map<std::wstring, std::optional<std::wstring>, less> set_env_;
-        std::string invalid_key_;
-        bool invalid_ = false;
+        std::string error_key_;
+        env_error error_ = env_error::none;
     };
 
     using os_handle      = void*;
@@ -88,6 +93,12 @@ namespace bee::subprocess {
         process_id dwThreadId;
     };
 
+    enum class arg_error {
+        none,
+        invalid_utf8,
+        contains_nul,
+    };
+
     struct args_t {
         void push(std::string_view v) noexcept;
         void push(const std::wstring& v) noexcept;
@@ -101,8 +112,14 @@ namespace bee::subprocess {
             return data_.size();
         }
 
+        std::optional<std::string> error_message() const;
+
     private:
+        void mark_error(size_t index, arg_error e) noexcept;
+
         std::vector<std::wstring> data_;
+        arg_error error_    = arg_error::none;
+        size_t error_index_ = 0;
     };
 
     file_handle create_nul_file(bool read);

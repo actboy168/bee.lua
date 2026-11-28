@@ -51,21 +51,82 @@ namespace bee::subprocess {
         }
     }
 
+    void args_t::mark_error(size_t index) noexcept {
+        if (error_ == arg_error::none) {
+            error_       = arg_error::contains_nul;
+            error_index_ = index;
+        }
+    }
+
     void args_t::push(char* str) noexcept {
         data_.emplace_back(str);
     }
 
     void args_t::push(std::string_view str) noexcept {
-        dynarray<char> tmp(str.data(), str.size() + 1);
+        if (str.find('\0') != std::string_view::npos) {
+            mark_error(data_.size());
+            return;
+        }
+        dynarray<char> tmp(str.size() + 1);
+        memcpy(tmp.data(), str.data(), str.size());
+        tmp[str.size()] = '\0';
         data_.emplace_back(tmp.release());
     }
 
+    std::optional<std::string> args_t::error_message() const {
+        if (error_ == arg_error::none) {
+            return std::nullopt;
+        }
+        return "argument #" + std::to_string(error_index_ + 1) + " contains NUL";
+    }
+
+    void envbuilder::mark_error(std::string_view key, env_error e) noexcept {
+        if (error_ == env_error::none) {
+            error_     = e;
+            error_key_ = std::string(key);
+        }
+    }
+
     void envbuilder::set(std::string_view key, std::string_view value) noexcept {
+        if (key.find('\0') != std::string_view::npos) {
+            mark_error(key, env_error::key_contains_nul);
+            return;
+        }
+        if (key.find('=') != std::string_view::npos) {
+            mark_error(key, env_error::key_contains_eq);
+            return;
+        }
+        if (value.find('\0') != std::string_view::npos) {
+            mark_error(key, env_error::value_contains_nul);
+            return;
+        }
         set_env_[key] = value;
     }
 
     void envbuilder::del(std::string_view key) noexcept {
+        if (key.find('\0') != std::string_view::npos) {
+            mark_error(key, env_error::key_contains_nul);
+            return;
+        }
+        if (key.find('=') != std::string_view::npos) {
+            mark_error(key, env_error::key_contains_eq);
+            return;
+        }
         set_env_[key] = std::nullopt;
+    }
+
+    std::optional<std::string> envbuilder::error_message() const {
+        switch (error_) {
+        case env_error::none:
+            return std::nullopt;
+        case env_error::key_contains_nul:
+            return "environment variable name contains NUL";
+        case env_error::key_contains_eq:
+            return "environment variable name contains '='";
+        case env_error::value_contains_nul:
+            return "value of environment variable '" + error_key_ + "' contains NUL";
+        }
+        return std::nullopt;
     }
 
     static void env_append(std::vector<char*>& envs, std::string_view k, std::string_view v) noexcept {

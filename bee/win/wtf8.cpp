@@ -1,15 +1,8 @@
 #include <bee/win/cwtf8.h>
 #include <bee/win/wtf8.h>
 
-#include <utility>
-
 namespace bee::wtf8 {
-    std::wstring u2w(std::string_view str) noexcept {
-        auto w = u2w_checked(str);
-        return w ? std::move(*w) : std::wstring {};
-    }
-
-    std::optional<std::wstring> u2w_checked(std::string_view str) noexcept {
+    std::optional<std::wstring> u2w(std::string_view str) noexcept {
         if (str.empty()) {
             return std::wstring {};
         }

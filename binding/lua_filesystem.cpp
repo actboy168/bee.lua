@@ -3,6 +3,7 @@
 #include <bee/lua/error.h>
 #include <bee/lua/module.h>
 #include <bee/lua/narrow.h>
+#include <bee/lua/path_check.h>
 #include <bee/lua/udata.h>
 #include <bee/nonstd/filesystem.h>
 #include <bee/nonstd/format.h>
@@ -131,8 +132,15 @@ namespace bee::lua_filesystem {
             if (lua_type(L, idx) == LUA_TSTRING) {
                 auto str = lua::checkstrview(L, idx);
 #if defined(_WIN32)
-                val.assign(wtf8::u2w(str));
+                std::wstring wstr;
+                if (auto e = check_path(str, wstr); e != path_error::none) {
+                    luaL_argerror(L, idx, path_error_message(e));
+                }
+                val.assign(std::move(wstr));
 #else
+                if (auto e = check_path(str); e != path_error::none) {
+                    luaL_argerror(L, idx, path_error_message(e));
+                }
                 val.assign(std::string { str.data(), str.size() });
 #endif
                 ptr = &val;
@@ -162,8 +170,15 @@ namespace bee::lua_filesystem {
             } else if (lua_type(L, 1) == LUA_TSTRING) {
                 auto str = lua::checkstrview(L, 1);
 #if defined(_WIN32)
-                lua::newudata<fs::path>(L, wtf8::u2w(str));
+                std::wstring wstr;
+                if (auto e = check_path(str, wstr); e != path_error::none) {
+                    luaL_argerror(L, 1, path_error_message(e));
+                }
+                lua::newudata<fs::path>(L, std::move(wstr));
 #else
+                if (auto e = check_path(str); e != path_error::none) {
+                    luaL_argerror(L, 1, path_error_message(e));
+                }
                 lua::newudata<fs::path>(L, std::string { str.data(), str.size() });
 #endif
             } else {

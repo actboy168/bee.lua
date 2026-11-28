@@ -52,12 +52,12 @@ end
 ---启动配置
 ---@class bee.subprocess.spawn_args
 ---@field [1] string|bee.fspath 程序路径
----@field [integer] string|bee.fspath|bee.subprocess.spawn_args 命令行参数（可嵌套数组）
+---@field [integer] string|bee.fspath|bee.subprocess.spawn_args 命令行参数（可嵌套数组）；Windows 上必须能转换为 UTF-16 且不能包含 NUL
 ---@field cwd? string|bee.fspath 工作目录
 ---@field stdin? boolean|file* true则创建管道，也可传入文件句柄
 ---@field stdout? boolean|file* true则创建管道，也可传入文件句柄
 ---@field stderr? boolean|file*|"stdout" true则创建管道，"stdout"则共享stdout
----@field env? table<string, string|false> 环境变量，false表示删除该变量（key/value 必须是合法 UTF-8，否则 spawn 返回 nil, err）
+---@field env? table<string, string|false> 环境变量，false表示删除该变量（Windows 上 key/value 必须能转换为 UTF-16 且不能包含 NUL，变量名不能包含 '='，否则 spawn 返回 nil, err）
 ---@field suspended? boolean 是否以挂起状态启动
 ---@field detached? boolean 是否以分离模式启动
 ---@field console? "new"|"disable"|"inherit"|"detached" Windows控制台模式
