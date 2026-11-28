@@ -320,6 +320,34 @@ function test_subprocess:test_env()
     test_env([[os.getenv "BEE_TEST_ENV_1" == nil]], { BEE_TEST_ENV_1 = false })
 end
 
+if platform.os == "windows" then
+    function test_subprocess:test_env_invalid_utf8()
+        local process, err = subprocess.spawn {
+            "cmd", "/c", "exit 0",
+            searchPath = true,
+            env = { BEE_TEST = "\xD6\xD0" },
+        }
+        lt.assertIsNil(process)
+        lt.assertTrue(err ~= nil and err:find("BEE_TEST", 1, true) ~= nil, err)
+
+        local process_key, err_key = subprocess.spawn {
+            "cmd", "/c", "exit 0",
+            searchPath = true,
+            env = { ["\xFF"] = "x" },
+        }
+        lt.assertIsNil(process_key)
+        lt.assertTrue(err_key ~= nil, err_key)
+    end
+
+    function test_subprocess:test_env_valid_utf8()
+        local process = shell:runlua(
+            [[assert(true)]],
+            { env = { BEE_TEST = "中文" } }
+        )
+        safe_exit(process)
+    end
+end
+
 function test_subprocess:test_args()
     testArgs("A")
     testArgs("A", "B")

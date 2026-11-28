@@ -11,6 +11,7 @@
 #include <signal.h>
 
 #include <optional>
+#include <string>
 
 #if defined(_WIN32)
 #    include <Windows.h>
@@ -297,7 +298,7 @@ namespace bee::lua_subprocess {
             return f;
         }
 
-        static void cast_env(lua_State* L, subprocess::spawn& self) {
+        static bool cast_env(lua_State* L, subprocess::spawn& self, std::string& err) {
             subprocess::envbuilder builder;
             if (LUA_TTABLE == lua_getfield(L, 1, "env")) {
                 lua_pushnil(L);
@@ -311,7 +312,16 @@ namespace bee::lua_subprocess {
                 }
             }
             lua_pop(L, 1);
+#if defined(_WIN32)
+            if (!builder.valid()) {
+                err = "invalid UTF-8 in environment variable '";
+                err += builder.invalid_key();
+                err += "'";
+                return false;
+            }
+#endif
             self.env(builder.release());
+            return true;
         }
 
         static void cast_suspended(lua_State* L, subprocess::spawn& self) {
@@ -375,7 +385,10 @@ namespace bee::lua_subprocess {
             }
 
             auto cwd = cast_cwd(L);
-            cast_env(L, spawn);
+            std::string env_err;
+            if (!cast_env(L, spawn, env_err)) {
+                return lua::return_error(L, env_err);
+            }
             cast_suspended(L, spawn);
             cast_option(L, spawn);
             cast_detached(L, spawn);

@@ -5,6 +5,7 @@
 
 #include <cstdint>
 #include <map>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -39,9 +40,18 @@ namespace bee::subprocess {
         void del(std::string_view key) noexcept;
         environment release() noexcept;
 
+        bool valid() const noexcept {
+            return !invalid_;
+        }
+        std::string_view invalid_key() const noexcept {
+            return invalid_key_;
+        }
+
     private:
         using less = ignore_case::less<std::wstring>;
-        std::map<std::wstring, std::optional<std::string_view>, less> set_env_;
+        std::map<std::wstring, std::optional<std::wstring>, less> set_env_;
+        std::string invalid_key_;
+        bool invalid_ = false;
     };
 
     using os_handle      = void*;

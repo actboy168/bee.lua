@@ -143,18 +143,28 @@ namespace bee::subprocess {
     }
 
     void envbuilder::set(std::string_view key, std::string_view value) noexcept {
-        set_env_[wtf8::u2w(key)] = value;
+        auto wkey   = wtf8::u2w_checked(key);
+        auto wvalue = wtf8::u2w_checked(value);
+        if (!wkey || !wvalue) {
+            if (!invalid_) {
+                invalid_     = true;
+                invalid_key_ = std::string(key);
+            }
+            return;
+        }
+        set_env_[std::move(*wkey)] = std::move(*wvalue);
     }
 
     void envbuilder::del(std::string_view key) noexcept {
-        set_env_[wtf8::u2w(key)] = std::nullopt;
-    }
-
-    static void env_append(strbuilder<wchar_t>& envs, std::wstring_view k, std::string_view v) noexcept {
-        envs += k;
-        envs += L"=";
-        envs += wtf8::u2w(v);
-        envs += L"\0";
+        auto wkey = wtf8::u2w_checked(key);
+        if (!wkey) {
+            if (!invalid_) {
+                invalid_     = true;
+                invalid_key_ = std::string(key);
+            }
+            return;
+        }
+        set_env_[std::move(*wkey)] = std::nullopt;
     }
 
     static void env_append(strbuilder<wchar_t>& envs, std::wstring_view k, std::wstring_view v) noexcept {
