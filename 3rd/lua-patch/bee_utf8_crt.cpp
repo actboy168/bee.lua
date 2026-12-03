@@ -14,6 +14,7 @@
 #    include <array>
 #    include <atomic>
 #    include <cassert>
+#    include <cstring>
 #    include <optional>
 #    include <string>
 #    include <string_view>
@@ -49,12 +50,12 @@ namespace {
         if (str.empty()) {
             return std::wstring {};
         }
-        size_t wlen = wtf8_to_utf16_length(str.data(), str.size());
-        if (wlen == (size_t)-1) {
+        std::wstring wresult(str.size(), L'\0');
+        size_t wlen = wresult.size();
+        if (!wtf8_to_utf16(str.data(), str.size(), wresult.data(), &wlen)) {
             return std::nullopt;
         }
-        std::wstring wresult(wlen, L'\0');
-        wtf8_to_utf16(str.data(), str.size(), wresult.data(), wlen);
+        wresult.resize(wlen);
         return wresult;
     }
 
@@ -153,12 +154,12 @@ char* __cdecl utf8_getenv(const char* varname) {
         return NULL;
     }
     size_t wlen = wcslen(wstr);
-    size_t len  = wtf8_from_utf16_length(wstr, wlen);
-    char* str   = (char*)malloc(len + 1);
+    size_t len  = wlen * 3 + 1;
+    char* str   = (char*)malloc(len);
     if (!str) {
         return NULL;
     }
-    wtf8_from_utf16(wstr, wlen, str, len);
+    wtf8_from_utf16(wstr, wlen, str, &len);
     str[len] = '\0';
 
     spinlock::guard _(getenv_lock);
@@ -172,11 +173,13 @@ char* __cdecl utf8_tmpnam(char* buffer) {
         return NULL;
     }
     size_t wlen = wcslen(tmp);
-    size_t len  = wtf8_from_utf16_length(tmp, wlen);
+    std::string encoded(wlen * 3, '\0');
+    size_t len = encoded.size();
+    wtf8_from_utf16(tmp, wlen, encoded.data(), &len);
     if (len >= L_tmpnam) {
         return NULL;
     }
-    wtf8_from_utf16(tmp, wlen, buffer, len);
+    std::memcpy(buffer, encoded.data(), len);
     buffer[len] = '\0';
     return buffer;
 }
@@ -196,12 +199,14 @@ unsigned long __stdcall utf8_GetModuleFileNameA(void* module, char* filename, un
     if (tmplen == 0) {
         return 0;
     }
-    size_t len = wtf8_from_utf16_length(tmp, tmplen);
+    char encoded[(MAX_PATH + 1) * 3];
+    size_t len = sizeof(encoded);
+    wtf8_from_utf16(tmp, tmplen, encoded, &len);
     if (len >= size) {
         SetLastError(ERROR_INSUFFICIENT_BUFFER);
         return 0;
     }
-    wtf8_from_utf16(tmp, tmplen, filename, len);
+    std::memcpy(filename, encoded, len);
     filename[len] = '\0';
     return (unsigned long)len;
 }
@@ -220,12 +225,14 @@ unsigned long __stdcall utf8_FormatMessageA(
     if (tmplen == 0) {
         return 0;
     }
-    size_t len = wtf8_from_utf16_length(tmp, tmplen);
+    char encoded[1024 * 3];
+    size_t len = sizeof(encoded);
+    wtf8_from_utf16(tmp, tmplen, encoded, &len);
     if (len >= nSize) {
         SetLastError(ERROR_INSUFFICIENT_BUFFER);
         return 0;
     }
-    wtf8_from_utf16(tmp, tmplen, lpBuffer, len);
+    std::memcpy(lpBuffer, encoded, len);
     lpBuffer[len] = '\0';
     return (unsigned long)len;
 }

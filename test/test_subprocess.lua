@@ -354,6 +354,14 @@ function test_subprocess:test_args_contains_nul()
 end
 
 if platform.os == "windows" then
+    local invalid_utf8 = {
+        "\xE0\x80\x80",
+        "\xE0\x9F\xBF",
+        "\xF4\x90\x80\x80",
+        "\xE0\xA0",
+        "\xF0\x90\x80",
+    }
+
     function test_subprocess:test_env_invalid_utf8()
         local process, err = spawn_with_env { BEE_TEST = "\xD6\xD0" }
         lt.assertIsNil(process)
@@ -364,11 +372,12 @@ if platform.os == "windows" then
         lt.assertTrue(err_key ~= nil and err_key:find("name", 1, true) ~= nil, err_key)
     end
 
-    function test_subprocess:test_env_overlong_nul()
-        -- overlong encoding of U+0000 must be rejected as invalid UTF-8
-        local process, err = spawn_with_env { BEE_TEST = "\xE0\x80\x80" }
-        lt.assertIsNil(process)
-        lt.assertTrue(err ~= nil and err:find("UTF-8", 1, true) ~= nil, err)
+    function test_subprocess:test_env_invalid_utf8_sequences()
+        for _, value in ipairs(invalid_utf8) do
+            local proc, err = spawn_with_env { BEE_TEST = value }
+            lt.assertIsNil(proc)
+            lt.assertTrue(err ~= nil and err:find("UTF-8", 1, true) ~= nil, err)
+        end
     end
 
     function test_subprocess:test_args_invalid_utf8()
@@ -378,6 +387,17 @@ if platform.os == "windows" then
         }
         lt.assertIsNil(process)
         lt.assertTrue(err ~= nil and err:find("argument", 1, true) ~= nil, err)
+    end
+
+    function test_subprocess:test_args_invalid_utf8_sequences()
+        for _, value in ipairs(invalid_utf8) do
+            local proc, err = subprocess.spawn {
+                "cmd", "/c", "exit 0", value,
+                searchPath = true,
+            }
+            lt.assertIsNil(proc)
+            lt.assertTrue(err ~= nil and err:find("argument", 1, true) ~= nil, err)
+        end
     end
 
     function test_subprocess:test_cwd_invalid_utf8()

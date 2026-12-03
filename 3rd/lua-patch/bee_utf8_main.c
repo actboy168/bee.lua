@@ -12,8 +12,8 @@ static char** utf8_create_args(int argc, wchar_t** wargv) {
     }
     for (int i = 0; i < argc; ++i) {
         size_t wlen = wcslen(wargv[i]);
-        size_t len  = wtf8_from_utf16_length(wargv[i], wlen);
-        argv[i]     = (char*)malloc((len + 1) * sizeof(char));
+        size_t len  = wlen * 3 + 1;
+        argv[i]     = (char*)malloc(len * sizeof(char));
 
         if (!argv[i]) {
             for (int j = 0; j < i; ++j) {
@@ -22,7 +22,7 @@ static char** utf8_create_args(int argc, wchar_t** wargv) {
             free(argv);
             return NULL;
         }
-        wtf8_from_utf16(wargv[i], wlen, argv[i], len);
+        wtf8_from_utf16(wargv[i], wlen, argv[i], &len);
         argv[i][len] = '\0';
     }
     argv[argc] = NULL;

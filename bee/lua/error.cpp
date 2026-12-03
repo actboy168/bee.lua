@@ -41,9 +41,10 @@ namespace bee::lua {
             while (wstr.size() && ((wstr.back() == L'\n') || (wstr.back() == L'\r'))) {
                 wstr.remove_suffix(1);
             }
-            size_t len = wtf8_from_utf16_length(wstr.data(), wstr.size());
-            std::string ret(len, '\0');
-            wtf8_from_utf16(wstr.data(), wstr.size(), ret.data(), len);
+            std::string ret(wstr.size() * 3, '\0');
+            size_t len = ret.size();
+            wtf8_from_utf16(wstr.data(), wstr.size(), ret.data(), &len);
+            ret.resize(len);
             return ret;
         }
         std::error_condition default_error_condition(int error_code) const noexcept override {

@@ -5,165 +5,211 @@ extern "C" {
 #endif
 
 #include <assert.h>
-#include <bee/utility/assume.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <string.h>
 
-#define WTF8_ASSUME(cond) \
-    assert(cond);         \
-    BEE_ASSUME(cond)
+// WTF-8 shift-DFA tables; regenerate with test/wtf8_dfa/gen_tables.lua.
+enum {
+    WTF8_DFA_ACC = 0,
+    WTF8_DFA_ERR = 63,
+};
 
-inline uint8_t wtf8_decode(const char* input, size_t length, uint32_t* res) {
-    if (length == 0) {
-        return 0;
-    }
-    uint8_t b1 = input[0];
-    if (b1 <= 0x7F) {
-        *res = b1;
-        return 1;
-    }
-    if (b1 < 0xC2 || b1 > 0xF4) {
-        return 0;
-    }
-    const size_t needed = (b1 <= 0xDF) ? 2 : (b1 <= 0xEF) ? 3 : 4;
-    if (length < needed) {
-        return 0;
-    }
-    uint32_t code_point = b1;
-    uint8_t b2          = input[1];
-    if ((b2 & 0xC0) != 0x80) {
-        return 0;
-    }
-    code_point = (code_point << 6) | (b2 & 0x3F);
-    if (b1 <= 0xDF) {
-        *res = 0x7FF & code_point;
-        return 2;
-    }
+// clang-format off
+static const uint8_t wtf8_dfa_class[256] = {
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+    2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2,
+    3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3,
+    3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3,
+    4, 4, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5,
+    5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5,
+    6, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7,
+    8, 9, 9, 9, 10, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11,
+};
 
-    uint8_t b3 = input[2];
-    if ((b3 & 0xC0) != 0x80) {
-        return 0;
-    }
-    code_point = (code_point << 6) | (b3 & 0x3F);
-    if (b1 <= 0xEF) {
-        code_point &= 0xFFFF;
-        if (code_point < 0x800) {
-            return 0;
+static const uint64_t wtf8_dfa_table[256] = {
+    0x0FFFFFFFFFFFFFC0ULL, 0x0FFFFFFFFFFFFFC0ULL, 0x0FFFFFFFFFFFFFC0ULL, 0x0FFFFFFFFFFFFFC0ULL,
+    0x0FFFFFFFFFFFFFC0ULL, 0x0FFFFFFFFFFFFFC0ULL, 0x0FFFFFFFFFFFFFC0ULL, 0x0FFFFFFFFFFFFFC0ULL,
+    0x0FFFFFFFFFFFFFC0ULL, 0x0FFFFFFFFFFFFFC0ULL, 0x0FFFFFFFFFFFFFC0ULL, 0x0FFFFFFFFFFFFFC0ULL,
+    0x0FFFFFFFFFFFFFC0ULL, 0x0FFFFFFFFFFFFFC0ULL, 0x0FFFFFFFFFFFFFC0ULL, 0x0FFFFFFFFFFFFFC0ULL,
+    0x0FFFFFFFFFFFFFC0ULL, 0x0FFFFFFFFFFFFFC0ULL, 0x0FFFFFFFFFFFFFC0ULL, 0x0FFFFFFFFFFFFFC0ULL,
+    0x0FFFFFFFFFFFFFC0ULL, 0x0FFFFFFFFFFFFFC0ULL, 0x0FFFFFFFFFFFFFC0ULL, 0x0FFFFFFFFFFFFFC0ULL,
+    0x0FFFFFFFFFFFFFC0ULL, 0x0FFFFFFFFFFFFFC0ULL, 0x0FFFFFFFFFFFFFC0ULL, 0x0FFFFFFFFFFFFFC0ULL,
+    0x0FFFFFFFFFFFFFC0ULL, 0x0FFFFFFFFFFFFFC0ULL, 0x0FFFFFFFFFFFFFC0ULL, 0x0FFFFFFFFFFFFFC0ULL,
+    0x0FFFFFFFFFFFFFC0ULL, 0x0FFFFFFFFFFFFFC0ULL, 0x0FFFFFFFFFFFFFC0ULL, 0x0FFFFFFFFFFFFFC0ULL,
+    0x0FFFFFFFFFFFFFC0ULL, 0x0FFFFFFFFFFFFFC0ULL, 0x0FFFFFFFFFFFFFC0ULL, 0x0FFFFFFFFFFFFFC0ULL,
+    0x0FFFFFFFFFFFFFC0ULL, 0x0FFFFFFFFFFFFFC0ULL, 0x0FFFFFFFFFFFFFC0ULL, 0x0FFFFFFFFFFFFFC0ULL,
+    0x0FFFFFFFFFFFFFC0ULL, 0x0FFFFFFFFFFFFFC0ULL, 0x0FFFFFFFFFFFFFC0ULL, 0x0FFFFFFFFFFFFFC0ULL,
+    0x0FFFFFFFFFFFFFC0ULL, 0x0FFFFFFFFFFFFFC0ULL, 0x0FFFFFFFFFFFFFC0ULL, 0x0FFFFFFFFFFFFFC0ULL,
+    0x0FFFFFFFFFFFFFC0ULL, 0x0FFFFFFFFFFFFFC0ULL, 0x0FFFFFFFFFFFFFC0ULL, 0x0FFFFFFFFFFFFFC0ULL,
+    0x0FFFFFFFFFFFFFC0ULL, 0x0FFFFFFFFFFFFFC0ULL, 0x0FFFFFFFFFFFFFC0ULL, 0x0FFFFFFFFFFFFFC0ULL,
+    0x0FFFFFFFFFFFFFC0ULL, 0x0FFFFFFFFFFFFFC0ULL, 0x0FFFFFFFFFFFFFC0ULL, 0x0FFFFFFFFFFFFFC0ULL,
+    0x0FFFFFFFFFFFFFC0ULL, 0x0FFFFFFFFFFFFFC0ULL, 0x0FFFFFFFFFFFFFC0ULL, 0x0FFFFFFFFFFFFFC0ULL,
+    0x0FFFFFFFFFFFFFC0ULL, 0x0FFFFFFFFFFFFFC0ULL, 0x0FFFFFFFFFFFFFC0ULL, 0x0FFFFFFFFFFFFFC0ULL,
+    0x0FFFFFFFFFFFFFC0ULL, 0x0FFFFFFFFFFFFFC0ULL, 0x0FFFFFFFFFFFFFC0ULL, 0x0FFFFFFFFFFFFFC0ULL,
+    0x0FFFFFFFFFFFFFC0ULL, 0x0FFFFFFFFFFFFFC0ULL, 0x0FFFFFFFFFFFFFC0ULL, 0x0FFFFFFFFFFFFFC0ULL,
+    0x0FFFFFFFFFFFFFC0ULL, 0x0FFFFFFFFFFFFFC0ULL, 0x0FFFFFFFFFFFFFC0ULL, 0x0FFFFFFFFFFFFFC0ULL,
+    0x0FFFFFFFFFFFFFC0ULL, 0x0FFFFFFFFFFFFFC0ULL, 0x0FFFFFFFFFFFFFC0ULL, 0x0FFFFFFFFFFFFFC0ULL,
+    0x0FFFFFFFFFFFFFC0ULL, 0x0FFFFFFFFFFFFFC0ULL, 0x0FFFFFFFFFFFFFC0ULL, 0x0FFFFFFFFFFFFFC0ULL,
+    0x0FFFFFFFFFFFFFC0ULL, 0x0FFFFFFFFFFFFFC0ULL, 0x0FFFFFFFFFFFFFC0ULL, 0x0FFFFFFFFFFFFFC0ULL,
+    0x0FFFFFFFFFFFFFC0ULL, 0x0FFFFFFFFFFFFFC0ULL, 0x0FFFFFFFFFFFFFC0ULL, 0x0FFFFFFFFFFFFFC0ULL,
+    0x0FFFFFFFFFFFFFC0ULL, 0x0FFFFFFFFFFFFFC0ULL, 0x0FFFFFFFFFFFFFC0ULL, 0x0FFFFFFFFFFFFFC0ULL,
+    0x0FFFFFFFFFFFFFC0ULL, 0x0FFFFFFFFFFFFFC0ULL, 0x0FFFFFFFFFFFFFC0ULL, 0x0FFFFFFFFFFFFFC0ULL,
+    0x0FFFFFFFFFFFFFC0ULL, 0x0FFFFFFFFFFFFFC0ULL, 0x0FFFFFFFFFFFFFC0ULL, 0x0FFFFFFFFFFFFFC0ULL,
+    0x0FFFFFFFFFFFFFC0ULL, 0x0FFFFFFFFFFFFFC0ULL, 0x0FFFFFFFFFFFFFC0ULL, 0x0FFFFFFFFFFFFFC0ULL,
+    0x0FFFFFFFFFFFFFC0ULL, 0x0FFFFFFFFFFFFFC0ULL, 0x0FFFFFFFFFFFFFC0ULL, 0x0FFFFFFFFFFFFFC0ULL,
+    0x0FFFFFFFFFFFFFC0ULL, 0x0FFFFFFFFFFFFFC0ULL, 0x0FFFFFFFFFFFFFC0ULL, 0x0FFFFFFFFFFFFFC0ULL,
+    0x0FFFFFFFFFFFFFC0ULL, 0x0FFFFFFFFFFFFFC0ULL, 0x0FFFFFFFFFFFFFC0ULL, 0x0FFFFFFFFFFFFFC0ULL,
+    0x07BFFC091E01203FULL, 0x07BFFC091E01203FULL, 0x07BFFC091E01203FULL, 0x07BFFC091E01203FULL,
+    0x07BFFC091E01203FULL, 0x07BFFC091E01203FULL, 0x07BFFC091E01203FULL, 0x07BFFC091E01203FULL,
+    0x07BFFC091E01203FULL, 0x07BFFC091E01203FULL, 0x07BFFC091E01203FULL, 0x07BFFC091E01203FULL,
+    0x07BFFC091E01203FULL, 0x07BFFC091E01203FULL, 0x07BFFC091E01203FULL, 0x07BFFC091E01203FULL,
+    0x0FDEFC091E01203FULL, 0x0FDEFC091E01203FULL, 0x0FDEFC091E01203FULL, 0x0FDEFC091E01203FULL,
+    0x0FDEFC091E01203FULL, 0x0FDEFC091E01203FULL, 0x0FDEFC091E01203FULL, 0x0FDEFC091E01203FULL,
+    0x0FDEFC091E01203FULL, 0x0FDEFC091E01203FULL, 0x0FDEFC091E01203FULL, 0x0FDEFC091E01203FULL,
+    0x0FDEFC091E01203FULL, 0x0FDEFC091E01203FULL, 0x0FDEFC091E01203FULL, 0x0FDEFC091E01203FULL,
+    0x0FDE48091E01203FULL, 0x0FDE48091E01203FULL, 0x0FDE48091E01203FULL, 0x0FDE48091E01203FULL,
+    0x0FDE48091E01203FULL, 0x0FDE48091E01203FULL, 0x0FDE48091E01203FULL, 0x0FDE48091E01203FULL,
+    0x0FDE48091E01203FULL, 0x0FDE48091E01203FULL, 0x0FDE48091E01203FULL, 0x0FDE48091E01203FULL,
+    0x0FDE48091E01203FULL, 0x0FDE48091E01203FULL, 0x0FDE48091E01203FULL, 0x0FDE48091E01203FULL,
+    0x0FDE48091E01203FULL, 0x0FDE48091E01203FULL, 0x0FDE48091E01203FULL, 0x0FDE48091E01203FULL,
+    0x0FDE48091E01203FULL, 0x0FDE48091E01203FULL, 0x0FDE48091E01203FULL, 0x0FDE48091E01203FULL,
+    0x0FDE48091E01203FULL, 0x0FDE48091E01203FULL, 0x0FDE48091E01203FULL, 0x0FDE48091E01203FULL,
+    0x0FDE48091E01203FULL, 0x0FDE48091E01203FULL, 0x0FDE48091E01203FULL, 0x0FDE48091E01203FULL,
+    0x0FFFFFFFFFFFFFFFULL, 0x0FFFFFFFFFFFFFFFULL, 0x0FFFFFFFFFFFFFC6ULL, 0x0FFFFFFFFFFFFFC6ULL,
+    0x0FFFFFFFFFFFFFC6ULL, 0x0FFFFFFFFFFFFFC6ULL, 0x0FFFFFFFFFFFFFC6ULL, 0x0FFFFFFFFFFFFFC6ULL,
+    0x0FFFFFFFFFFFFFC6ULL, 0x0FFFFFFFFFFFFFC6ULL, 0x0FFFFFFFFFFFFFC6ULL, 0x0FFFFFFFFFFFFFC6ULL,
+    0x0FFFFFFFFFFFFFC6ULL, 0x0FFFFFFFFFFFFFC6ULL, 0x0FFFFFFFFFFFFFC6ULL, 0x0FFFFFFFFFFFFFC6ULL,
+    0x0FFFFFFFFFFFFFC6ULL, 0x0FFFFFFFFFFFFFC6ULL, 0x0FFFFFFFFFFFFFC6ULL, 0x0FFFFFFFFFFFFFC6ULL,
+    0x0FFFFFFFFFFFFFC6ULL, 0x0FFFFFFFFFFFFFC6ULL, 0x0FFFFFFFFFFFFFC6ULL, 0x0FFFFFFFFFFFFFC6ULL,
+    0x0FFFFFFFFFFFFFC6ULL, 0x0FFFFFFFFFFFFFC6ULL, 0x0FFFFFFFFFFFFFC6ULL, 0x0FFFFFFFFFFFFFC6ULL,
+    0x0FFFFFFFFFFFFFC6ULL, 0x0FFFFFFFFFFFFFC6ULL, 0x0FFFFFFFFFFFFFC6ULL, 0x0FFFFFFFFFFFFFC6ULL,
+    0x0FFFFFFFFFFFFFEAULL, 0x0FFFFFFFFFFFFFCCULL, 0x0FFFFFFFFFFFFFCCULL, 0x0FFFFFFFFFFFFFCCULL,
+    0x0FFFFFFFFFFFFFCCULL, 0x0FFFFFFFFFFFFFCCULL, 0x0FFFFFFFFFFFFFCCULL, 0x0FFFFFFFFFFFFFCCULL,
+    0x0FFFFFFFFFFFFFCCULL, 0x0FFFFFFFFFFFFFCCULL, 0x0FFFFFFFFFFFFFCCULL, 0x0FFFFFFFFFFFFFCCULL,
+    0x0FFFFFFFFFFFFFCCULL, 0x0FFFFFFFFFFFFFCCULL, 0x0FFFFFFFFFFFFFCCULL, 0x0FFFFFFFFFFFFFCCULL,
+    0x0FFFFFFFFFFFFFF0ULL, 0x0FFFFFFFFFFFFFD8ULL, 0x0FFFFFFFFFFFFFD8ULL, 0x0FFFFFFFFFFFFFD8ULL,
+    0x0FFFFFFFFFFFFFF6ULL, 0x0FFFFFFFFFFFFFFFULL, 0x0FFFFFFFFFFFFFFFULL, 0x0FFFFFFFFFFFFFFFULL,
+    0x0FFFFFFFFFFFFFFFULL, 0x0FFFFFFFFFFFFFFFULL, 0x0FFFFFFFFFFFFFFFULL, 0x0FFFFFFFFFFFFFFFULL,
+    0x0FFFFFFFFFFFFFFFULL, 0x0FFFFFFFFFFFFFFFULL, 0x0FFFFFFFFFFFFFFFULL, 0x0FFFFFFFFFFFFFFFULL,
+};
+
+static const uint8_t wtf8_dfa_lead_mask[12] = {
+    0x7F, 0x00, 0x00, 0x00, 0x00, 0x1F, 0x0F, 0x0F, 0x07, 0x07, 0x07, 0x00,
+};
+// clang-format on
+
+// `dst_len`: in = capacity (>= src_len), out = units written; false on invalid input.
+inline bool wtf8_to_utf16(const char* src, size_t src_len, wchar_t* dst, size_t* dst_len) {
+    assert(dst_len != NULL);
+    assert(dst != NULL || src_len == 0);
+    assert(*dst_len >= src_len);
+
+    size_t i = 0;
+    while (src_len - i >= 8) {
+        uint64_t w;
+        memcpy(&w, src + i, 8);
+        if (w & 0x8080808080808080ULL) {
+            break;
         }
-        *res = code_point;
-        return 3;
+        i += 8;
     }
-
-    uint8_t b4 = input[3];
-    if ((b4 & 0xC0) != 0x80) {
-        return 0;
+    while (i < src_len && (uint8_t)src[i] < 0x80) {
+        ++i;
     }
-    code_point = (code_point << 6) | (b4 & 0x3F);
-    code_point &= 0x1FFFFF;
-    if (code_point < 0x10000) {
-        return 0;
-    }
-    if (code_point <= 0x10FFFF) {
-        *res = code_point;
-        return 4;
-    }
-    return 0;
-}
-
-inline size_t wtf8_to_utf16_length(const char* input, size_t length) {
-    size_t output_len = 0;
-    uint32_t code_point;
-    for (size_t i = 0; i < length;) {
-        uint8_t n = wtf8_decode(&input[i], length - i, &code_point);
-        if (n == 0) {
-            return (size_t)-1;
+    if (i == src_len) {
+        for (size_t k = 0; k < src_len; ++k) {
+            dst[k] = (wchar_t)(uint8_t)src[k];
         }
-        if (code_point > 0xFFFF) {
-            output_len += 2;
+        *dst_len = src_len;
+        return true;
+    }
+
+    uint32_t state = WTF8_DFA_ACC;
+    uint32_t cp    = 0;
+    size_t written = 0;
+    for (i = 0; i < src_len; ++i) {
+        uint8_t b = (uint8_t)src[i];
+        if (state == WTF8_DFA_ACC && b < 0x80) {
+            dst[written++] = (wchar_t)b;
+            continue;
+        }
+        if (state == WTF8_DFA_ACC) {
+            cp = b & wtf8_dfa_lead_mask[wtf8_dfa_class[b]];
         } else {
-            output_len += 1;
+            cp = (cp << 6) | (b & 0x3F);
         }
-        i += n;
+        if (state != WTF8_DFA_ERR) {
+            state = (uint32_t)((wtf8_dfa_table[b] >> state) & 63U);
+        }
+        if (state == WTF8_DFA_ERR) {
+            *dst_len = 0;
+            return false;
+        }
+        if (state == WTF8_DFA_ACC) {
+            if (cp > 0xFFFF) {
+                cp -= 0x10000;
+                dst[written++] = (wchar_t)(0xD800 + (cp >> 10));
+                dst[written++] = (wchar_t)(0xDC00 + (cp & 0x3FF));
+            } else {
+                dst[written++] = (wchar_t)cp;
+            }
+        }
     }
-    return output_len;
+    if (state != WTF8_DFA_ACC) {
+        *dst_len = 0;
+        return false;
+    }
+    *dst_len = written;
+    return true;
 }
 
-inline void wtf8_to_utf16(const char* input, size_t length, wchar_t* output, size_t output_len) {
-    uint32_t code_point;
-    for (size_t i = 0; i < length;) {
-        uint8_t n = wtf8_decode(&input[i], length - i, &code_point);
-        WTF8_ASSUME(n > 0);
-        if (code_point > 0xFFFF) {
-            WTF8_ASSUME(code_point <= 0x10FFFF);
-            *output++ = (((code_point - 0x10000) >> 10) + 0xD800);
-            *output++ = ((code_point - 0x10000) & 0x3FF) + 0xDC00;
-            output_len -= 2;
+// `dst_len`: in = capacity (>= src_len * 3), out = bytes written; never fails.
+inline void wtf8_from_utf16(const wchar_t* src, size_t src_len, char* dst, size_t* dst_len) {
+    assert(dst_len != NULL);
+    assert(dst != NULL || src_len == 0);
+    assert(*dst_len >= src_len * 3);
+    if (src_len == 0) {
+        *dst_len = 0;
+        return;
+    }
+
+    char* const start = dst;
+    for (size_t i = 0; i < src_len; ++i) {
+        uint32_t u = src[i];
+        if (u < 0x80) {
+            *dst++ = (char)u;
+        } else if (u < 0x800) {
+            *dst++ = (char)(0xC0 | (u >> 6));
+            *dst++ = (char)(0x80 | (u & 0x3F));
+        } else if (u >= 0xD800 && u <= 0xDBFF && i + 1 < src_len && src[i + 1] >= 0xDC00 && src[i + 1] <= 0xDFFF) {
+            uint32_t cp = 0x10000 + ((u - 0xD800) << 10) + (src[i + 1] - 0xDC00);
+            ++i;
+            *dst++ = (char)(0xF0 | (cp >> 18));
+            *dst++ = (char)(0x80 | ((cp >> 12) & 0x3F));
+            *dst++ = (char)(0x80 | ((cp >> 6) & 0x3F));
+            *dst++ = (char)(0x80 | (cp & 0x3F));
+        } else if (u >= 0x10000) {
+            *dst++ = (char)(0xF0 | (u >> 18));
+            *dst++ = (char)(0x80 | ((u >> 12) & 0x3F));
+            *dst++ = (char)(0x80 | ((u >> 6) & 0x3F));
+            *dst++ = (char)(0x80 | (u & 0x3F));
         } else {
-            *output++ = code_point;
-            output_len -= 1;
-        }
-        i += n;
-    }
-    (void)output_len;
-    WTF8_ASSUME(output_len == 0);
-}
-
-inline uint32_t wtf8_surrogate(const wchar_t* input, bool eof) {
-    uint32_t u = input[0];
-    if (u >= 0xD800 && u <= 0xDBFF && !eof) {
-        uint32_t next = input[1];
-        if (next >= 0xDC00 && next <= 0xDFFF) {
-            return 0x10000 + ((u - 0xD800) << 10) + (next - 0xDC00);
+            *dst++ = (char)(0xE0 | (u >> 12));
+            *dst++ = (char)(0x80 | ((u >> 6) & 0x3F));
+            *dst++ = (char)(0x80 | (u & 0x3F));
         }
     }
-    return u;
-}
-
-inline size_t wtf8_from_utf16_length(const wchar_t* input, size_t length) {
-    size_t output_len = 0;
-    for (size_t i = 0; i < length; ++i) {
-        uint32_t code_point = wtf8_surrogate(&input[i], length == i + 1);
-        if (code_point < 0x80) {
-            output_len += 1;
-        } else if (code_point < 0x800) {
-            output_len += 2;
-        } else if (code_point < 0x10000) {
-            output_len += 3;
-        } else {
-            output_len += 4;
-            i++;
-        }
-    }
-    return output_len;
-}
-
-inline void wtf8_from_utf16(const wchar_t* input, size_t length, char* output, size_t output_len) {
-    for (size_t i = 0; i < length; ++i) {
-        uint32_t code_point = wtf8_surrogate(&input[i], length == i + 1);
-        if (code_point < 0x80) {
-            *output++ = code_point;
-            output_len -= 1;
-        } else if (code_point < 0x800) {
-            *output++ = 0xC0 | (code_point >> 6);
-            *output++ = 0x80 | (code_point & 0x3F);
-            output_len -= 2;
-        } else if (code_point < 0x10000) {
-            *output++ = 0xE0 | (code_point >> 12);
-            *output++ = 0x80 | ((code_point >> 6) & 0x3F);
-            *output++ = 0x80 | (code_point & 0x3F);
-            output_len -= 3;
-        } else {
-            *output++ = 0xF0 | (code_point >> 18);
-            *output++ = 0x80 | ((code_point >> 12) & 0x3F);
-            *output++ = 0x80 | ((code_point >> 6) & 0x3F);
-            *output++ = 0x80 | (code_point & 0x3F);
-            output_len -= 4;
-            i++;
-        }
-    }
-    (void)output_len;
-    WTF8_ASSUME(output_len == 0);
+    *dst_len = (size_t)(dst - start);
 }
 
 #if defined(__cplusplus)

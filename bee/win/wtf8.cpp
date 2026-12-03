@@ -6,12 +6,12 @@ namespace bee::wtf8 {
         if (str.empty()) {
             return std::wstring {};
         }
-        size_t wlen = wtf8_to_utf16_length(str.data(), str.size());
-        if (wlen == (size_t)-1) {
+        std::wstring wresult(str.size(), L'\0');
+        size_t wlen = wresult.size();
+        if (!wtf8_to_utf16(str.data(), str.size(), wresult.data(), &wlen)) {
             return std::nullopt;
         }
-        std::wstring wresult(wlen, L'\0');
-        wtf8_to_utf16(str.data(), str.size(), wresult.data(), wlen);
+        wresult.resize(wlen);
         return wresult;
     }
 
@@ -19,9 +19,10 @@ namespace bee::wtf8 {
         if (wstr.empty()) {
             return "";
         }
-        size_t len = wtf8_from_utf16_length(wstr.data(), wstr.size());
-        std::string result(len, '\0');
-        wtf8_from_utf16(wstr.data(), wstr.size(), result.data(), len);
+        std::string result(wstr.size() * 3, '\0');
+        size_t len = result.size();
+        wtf8_from_utf16(wstr.data(), wstr.size(), result.data(), &len);
+        result.resize(len);
         return result;
     }
 }

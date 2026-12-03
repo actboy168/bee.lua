@@ -1,5 +1,6 @@
 local lt = require "ltest"
 local windows = require "bee.windows"
+local fs = require "bee.filesystem"
 
 local test_windows = lt.test "windows"
 
@@ -8,6 +9,22 @@ function test_windows:test_wtf8()
     local str = "ᜄȺy𐞲:𞢢𘴇𐀀'¥3̞[<i$" .. "\xF4\x8F\xBF\xBF"
     io.open(str..".txt", "wb"):close()
     os.remove(str..".txt")
+end
+
+function test_windows:test_wtf8_path()
+    lt.assertNotNil(fs.path("\xED\xA0\x80"))
+    lt.assertNotNil(fs.path("\xED\xBF\xBF"))
+
+    local invalid = {
+        "\xE0\x80\x80",
+        "\xE0\x9F\xBF",
+        "\xF4\x90\x80\x80",
+        "\xE0\xA0",
+        "\xF0\x90\x80",
+    }
+    for _, path in ipairs(invalid) do
+        lt.assertError(fs.path, path)
+    end
 end
 
 function test_windows:test_invalid_path()
