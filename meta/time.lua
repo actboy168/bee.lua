@@ -16,6 +16,11 @@ end
 function time.monotonic()
 end
 
+---读取与 time.monotonic() 相同的单调时钟，实际分辨率取决于平台
+---@return integer # 时间戳，单位为纳秒
+function time.monotonic_ns()
+end
+
 ---获取当前线程的CPU时间
 ---@return integer # CPU时间，单位为毫秒
 function time.thread()

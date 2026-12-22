@@ -12,6 +12,11 @@ namespace bee::lua_time {
         return 1;
     }
 
+    static int lua_monotonic_ns(lua_State* L) {
+        lua_pushinteger(L, static_cast<lua_Integer>(bee::time::monotonic_ns()));
+        return 1;
+    }
+
     static int lua_thread(lua_State* L) {
         lua_pushinteger(L, static_cast<lua_Integer>(bee::time::thread_ms()));
         return 1;
@@ -21,6 +26,7 @@ namespace bee::lua_time {
         luaL_Reg lib[] = {
             { "time", lua_time },
             { "monotonic", lua_monotonic },
+            { "monotonic_ns", lua_monotonic_ns },
             { "thread", lua_thread },
             { NULL, NULL },
         };

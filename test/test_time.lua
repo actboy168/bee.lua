@@ -15,3 +15,13 @@ function test_time:test_monotonic()
     local t1 = time.monotonic()
     lt.assertEquals(t1 > 0, true)
 end
+
+function test_time:test_monotonic_ns()
+    local before = time.monotonic()
+    local ns = time.monotonic_ns()
+    local after = time.monotonic()
+    lt.assertEquals(math.type(ns), "integer")
+    local ms = ns // 1000000
+    lt.assertEquals(before <= ms and ms <= after, true)
+    lt.assertEquals(time.monotonic_ns() >= ns, true)
+end
