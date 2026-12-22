@@ -173,6 +173,27 @@ local function assertEpollWait(epfd, values)
     lt.assertEquals(actual, expected)
 end
 
+function m.test_close_before_wait()
+    local epfd <close> = epoll.create(64)
+    local readers <const>, writers <const>, expected <const> = {}, {}, {}
+    for i = 1, 48 do
+        readers[i], writers[i] = assert(socket.pair())
+        assert(epfd:event_add(readers[i], epoll.EPOLLIN, i))
+    end
+    -- Windows submits the registrations on the first wait. A closed
+    -- descriptor must not prevent a different registration from running.
+    for i = 1, 48, 2 do
+        readers[i]:close()
+        lt.assertEquals(writers[i + 1]:send("x"), 1)
+        expected[#expected + 1] = { i + 1, "EPOLLIN" }
+    end
+    assertEpollWait(epfd, expected)
+    for i = 1, 48 do
+        if i % 2 == 0 then readers[i]:close() end
+        writers[i]:close()
+    end
+end
+
 function m.test_connect_event()
     do
         local sfd <close> = SimpleServer("tcp", "127.0.0.1", 0)

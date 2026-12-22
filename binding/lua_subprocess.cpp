@@ -238,6 +238,7 @@ namespace bee::lua_subprocess {
         }
 
         static file_handle cast_stdio(lua_State* L, const char* name, const file_handle handle) {
+            const bool input = strcmp(name, "stdin") == 0;
             switch (lua_getfield(L, 1, name)) {
             case LUA_TUSERDATA: {
                 luaL_Stream* p = lua::tofile(L, -1);
@@ -251,14 +252,14 @@ namespace bee::lua_subprocess {
                 if (!lua_toboolean(L, -1)) {
                     lua_pop(L, 1);
                     lua_pushnil(L);
-                    return subprocess::create_nul_file(strcmp(name, "stdin") != 0);
+                    return subprocess::create_nul_file(input);
                 }
                 auto pipe = subprocess::pipe::open();
                 if (!pipe) {
                     break;
                 }
                 lua_pop(L, 1);
-                if (strcmp(name, "stdin") == 0) {
+                if (input) {
                     FILE* f = pipe.wr.to_file(file_handle::mode::write);
                     if (!f) {
                         return {};
@@ -283,7 +284,7 @@ namespace bee::lua_subprocess {
                 if (strcmp(lua_tostring(L, -1), "nul") == 0) {
                     lua_pop(L, 1);
                     lua_pushnil(L);
-                    return subprocess::create_nul_file(strcmp(name, "stdin") != 0);
+                    return subprocess::create_nul_file(input);
                 }
                 break;
             }

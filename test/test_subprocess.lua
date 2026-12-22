@@ -117,6 +117,22 @@ function test_subprocess:test_kill()
     lt.assertEquals(process:detach(), true)
 end
 
+function test_subprocess:test_stdio_nul()
+    for _, nul in ipairs { false, "nul" } do
+        local process = shell:runlua([[
+            assert(io.stdin:read "a" == "")
+            assert(io.stdout:write "out")
+            assert(io.stdout:flush())
+            assert(io.stderr:write "err")
+            assert(io.stderr:flush())
+        ]], { stdin = nul, stdout = nul, stderr = nul })
+        lt.assertEquals(process.stdin, nil)
+        lt.assertEquals(process.stdout, nil)
+        lt.assertEquals(process.stderr, nil)
+        safe_exit(process)
+    end
+end
+
 function test_subprocess:test_stdio_1()
     local process = shell:runlua([[io.stdout:write("ok")]], { stdout = true })
     lt.assertEquals(process:wait(), 0)
@@ -501,6 +517,24 @@ function test_subprocess:test_cwd_stdio()
     lt.assertEquals(process.stdout:read "a", "ok")
     lt.assertEquals(process:detach(), true)
     fs.remove_all(path)
+end
+
+function test_subprocess:test_select_exit()
+    local blocked = shell:runlua([[io.read "a"]], { stdin = true })
+    lt.assertEquals(subprocess.select({ blocked }, 0), true)
+    lt.assertEquals(subprocess.select({ blocked }, 5), true)
+    lt.assertEquals(blocked:is_running(), true)
+    local first = shell:runlua([[
+        require("bee.thread").sleep(30)
+        os.exit(37)
+    ]])
+    lt.assertEquals(subprocess.select({ blocked, first }, 5000), true)
+    lt.assertEquals(first:is_running(), false)
+    lt.assertEquals(blocked:is_running(), true)
+    safe_exit(first, 37)
+    blocked.stdin:close()
+    lt.assertEquals(subprocess.select({ blocked }), true)
+    safe_exit(blocked)
 end
 
 function test_subprocess:test_select()

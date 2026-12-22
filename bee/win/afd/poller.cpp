@@ -5,6 +5,8 @@
 #include <bee/win/afd/poller.h>
 #include <bee/win/afd/poller_fd.h>
 
+#include <utility>
+
 namespace bee::net::afd {
     poller::poller(afd_context&& afd) noexcept
         : afd(std::move(afd)) {
@@ -22,7 +24,10 @@ namespace bee::net::afd {
         uint32_t u_timeout = timeout < 0 ? INFINITE : (uint32_t)timeout;
         hybrid_array<OVERLAPPED_ENTRY, 256> iocp_events(events.size());
         for (;;) {
-            for (auto iter = update_queue.begin(); iter != update_queue.end(); ++iter) {
+            // Closing an invalid fd erases it from update_queue. Process a
+            // detached batch so a backward shift cannot skip the next fd.
+            auto updates = std::move(update_queue);
+            for (auto iter = updates.begin(); iter != updates.end(); ++iter) {
                 poller_fd* fd = *iter;
                 switch (fd->update(afd)) {
                 case poller_fd::update_status::succee:
@@ -30,19 +35,16 @@ namespace bee::net::afd {
                 case poller_fd::update_status::close:
                     destory_fd(fd);
                     break;
-                case poller_fd::update_status::failed: {
-                    flatset<poller_fd*> queue;
-                    for (; iter != update_queue.end(); ++iter) {
-                        queue.insert(*iter);
+                case poller_fd::update_status::failed:
+                    for (; iter != updates.end(); ++iter) {
+                        update_queue.insert(*iter);
                     }
-                    std::swap(queue, update_queue);
                     return -1;
-                }
                 default:
                     std::unreachable();
                 }
             }
-            update_queue.clear();
+            updates.clear();
             uint32_t count = afd_wait(afd, iocp_events, u_timeout);
             if (count == (uint32_t)-1) {
                 if (GetLastError() == WAIT_TIMEOUT) {

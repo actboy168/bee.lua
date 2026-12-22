@@ -1,5 +1,7 @@
 #pragma once
 
+#include <type_traits>
+
 #if __has_include(<version>)
 #    include <version>
 #endif
@@ -24,12 +26,13 @@ namespace bee {
 
 #    include <atomic>
 #    include <chrono>
+#    include <cstddef>
 #    include <cstdint>
 
 namespace bee {
     class atomic_semaphore {
     public:
-        constexpr explicit atomic_semaphore(const ptrdiff_t desired) noexcept
+        constexpr explicit atomic_semaphore(const std::ptrdiff_t desired) noexcept
             : counter(static_cast<atomic_sync::value_type>(desired)) {
         }
 

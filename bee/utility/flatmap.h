@@ -1,466 +1,439 @@
 #pragma once
 
-#include <algorithm>
+#include <cstddef>
 #include <cstdint>
-#include <cstdlib>
-#include <cstring>
 #include <functional>
 #include <limits>
+#include <memory>
+#include <new>
 #include <stdexcept>
+#include <tuple>
 #include <type_traits>
+#include <utility>
 
 namespace bee {
     template <typename T>
     struct flatmap_hash {
-        size_t operator()(T v) const noexcept {
-            if constexpr (std::is_integral_v<T>) {
-                uint64_t x = static_cast<uint64_t>(v);
-                x ^= x >> 33U;
-                x *= UINT64_C(0xff51afd7ed558ccd);
-                x ^= x >> 33U;
-                x *= UINT64_C(0xc4ceb9fe1a85ec53);
-                x ^= x >> 33U;
-                return static_cast<size_t>(x);
-            } else if constexpr (sizeof(v) <= sizeof(uint64_t) && std::is_trivially_copy_constructible_v<T>) {
-                uint64_t i = 0;
-                memcpy(&i, &v, sizeof(v));
-                flatmap_hash<uint64_t> h;
-                return h(i);
+        size_t operator()(const T& v) const noexcept(std::is_nothrow_invocable_v<std::hash<T>, const T&>) {
+            if constexpr (std::is_integral_v<T> || std::is_enum_v<T>) {
+                return mix(static_cast<uint64_t>(v));
+            } else if constexpr (std::is_pointer_v<T>) {
+                return mix(reinterpret_cast<uintptr_t>(v));
             } else {
                 return std::hash<T> {}(v);
             }
         }
-    };
 
-    template <typename key_type, typename mapped_type>
-    struct flatmap_bucket_kv {
-        key_type key;
-        mapped_type obj;
-        uint8_t dib;
-        flatmap_bucket_kv(const key_type& key, mapped_type&& obj, uint8_t dib) noexcept
-            : key(key)
-            , obj(std::forward<mapped_type>(obj))
-            , dib(dib) {
+    private:
+        static size_t mix(uint64_t x) noexcept {
+            x ^= x >> 33U;
+            x *= UINT64_C(0xff51afd7ed558ccd);
+            x ^= x >> 33U;
+            x *= UINT64_C(0xc4ceb9fe1a85ec53);
+            x ^= x >> 33U;
+            return static_cast<size_t>(x);
         }
     };
 
-    template <typename key_type>
-    struct flatmap_bucket_kv<key_type, void> {
-        key_type key;
-        uint8_t dib;
-        flatmap_bucket_kv(const key_type& key, uint8_t dib) noexcept
-            : key(key)
-            , dib(dib) {
-        }
-    };
+    namespace detail {
+        // The bucket's probe distance tracks the lifetime of both members.
+        template <typename T>
+        struct flatmap_value {
+            union {
+                T obj;
+            };
+            flatmap_value() noexcept {}
+            ~flatmap_value() noexcept {}
+        };
 
-    template <typename key_type, typename mapped_type>
-    struct flatmap_bucket_vk {
-        mapped_type obj;
-        key_type key;
-        uint8_t dib;
-        flatmap_bucket_vk(const key_type& key, mapped_type&& obj, uint8_t dib) noexcept
-            : obj(std::forward<mapped_type>(obj))
-            , key(key)
-            , dib(dib) {
-        }
-    };
+        template <>
+        struct flatmap_value<void> {};
+    }
 
-    template <typename key_type>
-    struct flatmap_bucket_vk<key_type, void> {
-        key_type key;
-        uint8_t dib;
-        flatmap_bucket_vk(const key_type& key, uint8_t dib) noexcept
-            : key(key)
-            , dib(dib) {
-        }
-    };
-
+    // Robin Hood hashing with backward-shift deletion. Insertion and erasure
+    // may relocate other entries even when the table does not grow.
     template <typename Key, typename T, typename KeyHash = flatmap_hash<Key>, typename KeyEqual = std::equal_to<Key>>
     class flatmap
         : public KeyHash
         , public KeyEqual {
-    private:
-        using key_type                         = Key;
-        using mapped_type                      = T;
-        static constexpr size_t kInvalidSlot   = size_t(-1);
-        static constexpr size_t kMaxLoadFactor = 80;
-        static constexpr uint8_t kMaxDistance  = 128;
-        static constexpr size_t kMaxTryRehash  = 1;
-        using bucket_kv                        = flatmap_bucket_kv<key_type, mapped_type>;
-        using bucket_vk                        = flatmap_bucket_vk<key_type, mapped_type>;
+        static constexpr bool is_set    = std::is_void_v<T>;
+        static constexpr bool safe_hash = std::is_nothrow_invocable_v<const KeyHash&, const Key&>;
+        static_assert(std::is_nothrow_move_constructible_v<Key>);
+        static_assert(is_set || std::is_nothrow_move_constructible_v<T>);
 
     public:
-        using bucket = std::conditional_t<sizeof(bucket_kv) <= sizeof(bucket_vk), bucket_kv, bucket_vk>;
-        static_assert(sizeof(bucket) <= 3 * sizeof(size_t));
+        using key_type    = Key;
+        using mapped_type = T;
 
-        flatmap() noexcept = default;
-        flatmap(flatmap&& rhs) noexcept {
-            std::swap(m_mask, rhs.m_mask);
-            std::swap(m_maxsize, rhs.m_maxsize);
-            std::swap(m_size, rhs.m_size);
-            std::swap(m_buckets, rhs.m_buckets);
-        }
+        struct bucket : detail::flatmap_value<T> {
+            union {
+                Key key;
+            };
+            uint32_t dib = 0;  // One-based distance from home. Zero means empty.
 
-        flatmap& operator=(flatmap&& rhs) noexcept {
-            if (this != &rhs) {
-                std::swap(m_mask, rhs.m_mask);
-                std::swap(m_maxsize, rhs.m_maxsize);
-                std::swap(m_size, rhs.m_size);
-                std::swap(m_buckets, rhs.m_buckets);
+            bucket() noexcept {}
+            bucket(const bucket&)            = delete;
+            bucket& operator=(const bucket&) = delete;
+
+            ~bucket() noexcept {
+                reset();
             }
-            return *this;
+
+            void reset() noexcept {
+                if (dib) {
+                    key.~Key();
+                    if constexpr (!is_set) {
+                        this->obj.~T();
+                    }
+                    dib = 0;
+                }
+            }
+
+            template <typename... Args>
+            void init(const Key& k, Args&&... args) {
+                Key copy(k);
+                if constexpr (!is_set) {
+                    ::new (static_cast<void*>(std::addressof(this->obj))) T(std::forward<Args>(args)...);
+                } else {
+                    static_assert(sizeof...(Args) == 0);
+                }
+                ::new (static_cast<void*>(std::addressof(key))) Key(std::move(copy));
+                dib = 1;
+            }
+
+            // The destination is empty. Moving cannot throw once a cluster
+            // has been opened for insertion or deletion.
+            void take(bucket& src, uint32_t distance) noexcept {
+                ::new (static_cast<void*>(std::addressof(key))) Key(std::move(src.key));
+                if constexpr (!is_set) {
+                    ::new (static_cast<void*>(std::addressof(this->obj))) T(std::move(src.obj));
+                }
+                dib = distance;
+                src.reset();
+            }
+        };
+
+        struct rawdata {
+            struct {
+                size_t mask    = 0;
+                size_t maxsize = 0;
+                size_t size    = 0;
+            } h;
+            bucket* buckets = nullptr;
+        };
+
+        flatmap() = default;
+        explicit flatmap(KeyHash hash, KeyEqual equal = {})
+            : KeyHash(std::move(hash))
+            , KeyEqual(std::move(equal)) {
         }
 
         flatmap(const flatmap&)            = delete;
         flatmap& operator=(const flatmap&) = delete;
 
+        flatmap(flatmap&& rhs) noexcept(std::is_nothrow_move_constructible_v<KeyHash> && std::is_nothrow_move_constructible_v<KeyEqual>)
+            : KeyHash(std::move(static_cast<KeyHash&>(rhs)))
+            , KeyEqual(std::move(static_cast<KeyEqual&>(rhs)))
+            , data(std::exchange(rhs.data, {})) {
+        }
+
+        flatmap& operator=(flatmap&& rhs) noexcept(std::is_nothrow_move_assignable_v<KeyHash> && std::is_nothrow_move_assignable_v<KeyEqual>) {
+            if (this != &rhs) {
+                clear();
+                KeyHash::operator=(std::move(static_cast<KeyHash&>(rhs)));
+                KeyEqual::operator=(std::move(static_cast<KeyEqual&>(rhs)));
+                data = std::exchange(rhs.data, {});
+            }
+            return *this;
+        }
+
         ~flatmap() noexcept {
-            clear();
+            delete[] data.buckets;
         }
 
-        std::conditional_t<std::is_same_v<mapped_type, void>, bool, std::tuple<bool, mapped_type*>>
-        find_or_insert(const key_type& key) {
-            if (m_size >= m_maxsize) {
-                increase_size();
-            }
-            uint8_t dib = 1;
-            size_t slot = KeyHash::operator()(key) & m_mask;
-            for (;;) {
-                if (m_buckets[slot].dib == 0) {
-                    ++m_size;
-                    new (&m_buckets[slot].key) key_type { key };
-                    m_buckets[slot].dib = dib;
-                    if constexpr (std::is_same_v<mapped_type, void>) {
-                        return false;
-                    } else {
-                        return { false, &m_buckets[slot].obj };
-                    }
-                }
-                if (KeyEqual::operator()(m_buckets[slot].key, key)) {
-                    if constexpr (std::is_same_v<mapped_type, void>) {
-                        return true;
-                    } else {
-                        return { true, &m_buckets[slot].obj };
-                    }
-                }
-                if (m_buckets[slot].dib < dib) {
-                    bucket tmp = std::move(m_buckets[slot]);
-                    ++tmp.dib;
-                    internal_insert<kMaxTryRehash>((slot + 1) & m_mask, std::move(tmp));
-                    new (&m_buckets[slot].key) key_type { key };
-                    m_buckets[slot].dib = dib;
-                    if constexpr (std::is_same_v<mapped_type, void>) {
-                        return false;
-                    } else {
-                        return { false, &m_buckets[slot].obj };
-                    }
-                }
-                ++dib;
-                slot = (slot + 1) & m_mask;
-            }
+        [[nodiscard]] const rawdata& toraw() const noexcept {
+            return data;
         }
 
-        template <typename MappedType>
-        bool insert(const key_type& key, MappedType obj) {
-            if constexpr (std::is_same_v<mapped_type, void>) {
-                return !find_or_insert(key);
-            } else {
-                auto [found, value] = find_or_insert(key);
-                if (!found) {
-                    new (value) mapped_type { std::forward<mapped_type>(obj) };
-                }
-                return !found;
-            }
-        }
-
-        template <typename MappedType>
-        void insert_or_assign(const key_type& key, MappedType obj) {
-            auto [found, value] = find_or_insert(key);
-            if constexpr (!std::is_trivially_destructible_v<mapped_type>) {
-                if (found) {
-                    value->~mapped_type();
-                }
-            }
-            new (value) mapped_type { std::forward<mapped_type>(obj) };
-        }
-
-        [[nodiscard]] bool contains(const key_type& key) const noexcept {
-            auto slot = find_key(key);
-            return slot != kInvalidSlot;
+        [[nodiscard]] rawdata& toraw() noexcept {
+            return data;
         }
 
         [[nodiscard]] size_t size() const noexcept {
-            return m_size;
+            return data.h.size;
         }
 
         [[nodiscard]] bool empty() const noexcept {
             return size() == 0;
         }
 
-        [[nodiscard]] mapped_type* find(const key_type& key) noexcept {
-            auto slot = find_key(key);
-            if (slot == kInvalidSlot) {
-                return nullptr;
-            }
-            return &m_buckets[slot].obj;
+        [[nodiscard]] bool contains(const Key& key) const {
+            return find_bucket(key) != nullptr;
         }
 
-        [[nodiscard]] const mapped_type* find(const key_type& key) const noexcept {
-            return const_cast<flatmap*>(this)->find(key);
+        [[nodiscard]] auto find(const Key& key) const {
+            const auto* b = find_bucket(key);
+            if constexpr (is_set) {
+                return b ? std::addressof(b->key) : nullptr;
+            } else {
+                return b ? std::addressof(b->obj) : nullptr;
+            }
         }
 
-        void erase(const key_type& key) noexcept {
-            auto slot = find_key(key);
-            if (slot == kInvalidSlot) {
-                return;
+        [[nodiscard]] auto find(const Key& key) {
+            if constexpr (is_set) {
+                return std::as_const(*this).find(key);
+            } else {
+                return const_cast<T*>(std::as_const(*this).find(key));
             }
+        }
 
-            size_t next_slot = (slot + 1) & m_mask;
-            while (m_buckets[next_slot].dib > 1) {
-                m_buckets[slot] = std::move(m_buckets[next_slot]);
-                --m_buckets[slot].dib;
-
-                slot      = next_slot;
-                next_slot = (next_slot + 1) & m_mask;
+        // The flag is true for an existing key. On insertion construct the
+        // value from args, or value-initialize it when args is empty.
+        template <typename... Args>
+        auto find_or_insert(const Key& key, Args&&... args) {
+            auto [found, b] = emplace(key, std::forward<Args>(args)...);
+            if constexpr (is_set) {
+                return found;
+            } else {
+                return std::make_tuple(found, std::addressof(b->obj));
             }
+        }
 
-            m_buckets[slot].key.~key_type();
-            if constexpr (!std::is_same_v<mapped_type, void>) {
-                m_buckets[slot].obj.~mapped_type();
+        template <typename... Args>
+        bool insert(const Key& key, Args&&... args) {
+            return !emplace(key, std::forward<Args>(args)...).first;
+        }
+
+        template <typename U>
+        void insert_or_assign(const Key& key, U&& value) {
+            auto [found, b] = emplace(key, std::forward<U>(value));
+            if (found) {
+                b->obj = std::forward<U>(value);
             }
-            m_buckets[slot].dib = 0;
-            m_size--;
+        }
+
+        bool erase(const Key& key) {
+            if (empty()) {
+                return false;
+            }
+            auto [slot, dib] = locate(key, hash_key(key));
+            if (dib != 0) {
+                return false;
+            }
+            auto* buckets = data.buckets;
+            buckets[slot].reset();
+            size_t next = (slot + 1) & data.h.mask;
+            while (buckets[next].dib > 1) {
+                buckets[slot].take(buckets[next], buckets[next].dib - 1);
+                slot = next;
+                next = (next + 1) & data.h.mask;
+            }
+            --data.h.size;
+            return true;
         }
 
         void clear() noexcept {
-            if constexpr (!std::is_trivially_destructible_v<bucket>) {
-                if (m_size != 0) {
-                    for (size_t i = 0; i < m_mask + 1; ++i) {
-                        if (m_buckets[i].dib != 0) {
-                            m_buckets[i].key.~key_type();
-                            m_buckets[i].obj.~mapped_type();
-                            --m_size;
-                            if (m_size == 0) {
-                                break;
-                            }
-                        }
+            delete[] data.buckets;
+            data = {};
+        }
+
+        void reserve(size_t n) {
+            if (n > data.h.maxsize) {
+                rehash(n);
+            }
+        }
+
+        void rehash(size_t n) {
+            if (n < size()) {
+                n = size();
+            }
+            size_t slots = 8;
+            while (max_size_for(slots) < n) {
+                constexpr size_t max_slots = (std::numeric_limits<size_t>::max)() / sizeof(bucket);
+                if (slots > max_slots / 2 || slots > UINT32_MAX / 2) {
+                    throw std::overflow_error("flatmap overflow");
+                }
+                slots *= 2;
+            }
+            if (slots == data.h.mask + 1) {
+                return;
+            }
+
+            // If hashing can throw, finish it before moving any live object.
+            std::unique_ptr<size_t[]> hashes;
+            if constexpr (!safe_hash) {
+                hashes.reset(new size_t[size()]);
+                size_t j = 0;
+                for (size_t i = 0; j < size(); ++i) {
+                    if (data.buckets[i].dib) {
+                        hashes[j++] = hash_key(data.buckets[i].key);
                     }
                 }
             }
 
-            if (m_mask != 0) {
-                std::free(m_buckets);
-            }
-            m_mask    = 0;
-            m_maxsize = 0;
-            m_size    = 0;
-            m_buckets = reinterpret_cast<bucket*>(&m_mask);
-        }
-
-        void rehash(size_t c) {
-            rehash(c, true);
-        }
-
-        void reserve(size_t c) {
-            rehash(c * 100 / kMaxLoadFactor, false);
-        }
-
-        struct iterator {
-            const flatmap& m;
-            size_t n;
-            iterator(const flatmap& m, size_t n) noexcept
-                : m(m)
-                , n(n) {
-                if (m.m_size == 0) {
-                    this->n = m.m_mask + 1;
-                    return;
+            rawdata next { { slots - 1, max_size_for(slots), size() }, new bucket[slots] };
+            for (size_t i = 0, j = 0; j < size(); ++i) {
+                auto& src = data.buckets[i];
+                if (!src.dib) {
+                    continue;
                 }
-                next_valid();
-            }
-            bool operator!=(const iterator& rhs) const noexcept {
-                return &m != &rhs.m || n != rhs.n;
-            }
-            void operator++() noexcept {
-                n++;
-                next_valid();
-            }
-            auto operator*() noexcept {
-                auto& bucket = m.m_buckets[n];
-                if constexpr (std::is_same_v<mapped_type, void>) {
-                    return bucket.key;
+                size_t hash;
+                if constexpr (safe_hash) {
+                    hash = hash_key(src.key);
                 } else {
-                    return std::make_pair(bucket.key, bucket.obj);
+                    hash = hashes[j];
+                }
+                place(next, insertion_point(next, hash), src);
+                ++j;
+            }
+            delete[] data.buckets;
+            data = next;
+        }
+
+        template <bool Const>
+        class basic_iterator {
+            using map_type = std::conditional_t<Const, const flatmap, flatmap>;
+            map_type* map;
+            size_t index;
+
+            void skip_empty() noexcept {
+                while (index <= map->data.h.mask && !map->data.buckets[index].dib) {
+                    ++index;
                 }
             }
-            void next_valid() noexcept {
-                while (n != (m.m_mask + 1) && m.m_buckets[n].dib == 0) {
-                    n++;
+
+        public:
+            basic_iterator(map_type& m, size_t n) noexcept
+                : map(&m)
+                , index(m.empty() ? m.data.h.mask + 1 : n) {
+                skip_empty();
+            }
+
+            bool operator==(const basic_iterator& rhs) const noexcept {
+                return map == rhs.map && index == rhs.index;
+            }
+            bool operator!=(const basic_iterator& rhs) const noexcept {
+                return !(*this == rhs);
+            }
+            basic_iterator& operator++() noexcept {
+                ++index;
+                skip_empty();
+                return *this;
+            }
+            decltype(auto) operator*() const noexcept {
+                const auto& k = map->data.buckets[index].key;
+                if constexpr (is_set) {
+                    return (k);
+                } else {
+                    using ref = std::conditional_t<Const, const T&, T&>;
+                    return std::pair<const Key&, ref>(k, map->data.buckets[index].obj);
                 }
             }
         };
-        using const_iterator = iterator;
 
-        [[nodiscard]] const_iterator begin() const noexcept {
-            return const_iterator { *this, 0 };
-        }
-        [[nodiscard]] const_iterator end() const noexcept {
-            return const_iterator { *this, m_mask + 1 };
-        }
+        using iterator       = basic_iterator<false>;
+        using const_iterator = basic_iterator<true>;
 
         [[nodiscard]] iterator begin() noexcept {
-            return iterator { *this, 0 };
+            return { *this, 0 };
         }
         [[nodiscard]] iterator end() noexcept {
-            return iterator { *this, m_mask + 1 };
+            return { *this, data.h.mask + 1 };
         }
-
-        struct rawdata {
-            struct {
-                size_t mask;
-                size_t maxsize;
-                size_t size;
-            } h;
-            bucket* buckets;
-        };
-        [[nodiscard]] const rawdata& toraw() const noexcept {
-            return *reinterpret_cast<const rawdata*>(&m_mask);
+        [[nodiscard]] const_iterator begin() const noexcept {
+            return { *this, 0 };
         }
-        [[nodiscard]] rawdata& toraw() noexcept {
-            return *reinterpret_cast<rawdata*>(&m_mask);
-        }
-
-#if 0
-    [[nodiscard]] size_t max_distance() const noexcept {
-        uint8_t distance = 0;
-        for (size_t i = 0; i < m_mask + 1; ++i) {
-            distance = (std::max)(m_buckets[i].dib, distance);
-        }
-        return distance;
-    }
-#endif
-
-    private:
-        [[nodiscard]] size_t find_key(const key_type& key) const noexcept {
-            size_t slot = KeyHash::operator()(key) & m_mask;
-            for (uint32_t dib = 1;; ++dib) {
-                if (m_buckets[slot].dib != 0 && KeyEqual::operator()(key, m_buckets[slot].key)) {
-                    return slot;
-                }
-                slot = (slot + 1) & m_mask;
-                if (dib > m_buckets[slot].dib) {
-                    return kInvalidSlot;
-                }
-            }
-        }
-
-        [[nodiscard]] size_t calc_maxsize(size_t maxsize) const noexcept {
-            if (maxsize <= (std::numeric_limits<size_t>::max)() / 100) {
-                return maxsize * kMaxLoadFactor / 100;
-            }
-            return (maxsize / 100) * kMaxLoadFactor;
-        }
-
-        template <size_t REHASH>
-        void internal_insert(size_t slot, bucket&& tmp) {
-            for (;;) {
-                if (m_buckets[slot].dib == 0) {
-                    new (&m_buckets[slot]) bucket(std::forward<bucket>(tmp));
-                    ++m_size;
-                    return;
-                }
-                if (m_buckets[slot].dib < tmp.dib) {
-                    std::swap(tmp, m_buckets[slot]);
-                }
-                if (tmp.dib >= kMaxDistance - 1) {
-                    if constexpr (REHASH > 0) {
-                        increase_size();
-                        return internal_insert<REHASH - 1>(std::forward<bucket>(tmp));
-                    }
-                    throw_overflow();
-                }
-                ++tmp.dib;
-                slot = (slot + 1) & m_mask;
-            }
-        }
-
-        template <size_t REHASH>
-        void internal_insert(bucket&& b) {
-            size_t slot = KeyHash::operator()(b.key) & m_mask;
-            b.dib       = 1;
-            return internal_insert<REHASH>(slot, std::forward<bucket>(b));
-        }
-
-        void increase_size() {
-            rehash((m_mask + 1) * 2, true);
-        }
-
-        void rehash(size_t c, bool force) {
-            size_t minsize    = (std::max)(c, m_size);
-            size_t newmaxsize = 8;
-            while (calc_maxsize(newmaxsize) < minsize && newmaxsize != 0) {
-                newmaxsize *= 2;
-            }
-            if (newmaxsize == 0) {
-                throw_overflow();
-            }
-            if (!force && newmaxsize <= m_mask + 1) {
-                return;
-            }
-
-            bucket* oldbuckets = m_buckets;
-            size_t oldmaxsize  = m_mask + 1;
-
-            m_buckets = alloc_bucket(newmaxsize);
-            m_size    = 0;
-            m_maxsize = size_t(newmaxsize * kMaxLoadFactor / 100);
-            m_mask    = newmaxsize - 1;
-            if (oldmaxsize <= 1) {
-                return;
-            }
-
-            free_bucket guard { oldbuckets };
-            for (size_t i = 0; i < oldmaxsize; ++i) {
-                if (oldbuckets[i].dib != 0) {
-                    internal_insert<0>(std::move(oldbuckets[i]));
-                }
-            }
-        }
-
-        struct free_bucket {
-            ~free_bucket() noexcept { std::free(b); }
-            bucket* b;
-        };
-
-        static bucket* alloc_bucket(size_t n) {
-            void* t = std::malloc(n * sizeof(bucket));
-            if (!t) {
-                throw std::bad_alloc {};
-            }
-            std::memset(t, 0, n * sizeof(bucket));
-            return reinterpret_cast<bucket*>(t);
-        }
-
-        void throw_overflow() const {
-            throw std::overflow_error("flatmap overflow");
+        [[nodiscard]] const_iterator end() const noexcept {
+            return { *this, data.h.mask + 1 };
         }
 
     private:
-        size_t m_mask     = 0;
-        size_t m_maxsize  = 0;
-        size_t m_size     = 0;
-        bucket* m_buckets = reinterpret_cast<bucket*>(&m_mask);
+        rawdata data;
+
+        size_t hash_key(const Key& key) const noexcept(safe_hash) {
+            return KeyHash::operator()(key);
+        }
+
+        static size_t max_size_for(size_t slots) noexcept {
+            // An 80% load factor without multiplying the slot count.
+            return slots - (slots + 4) / 5;
+        }
+
+        struct position {
+            size_t slot;
+            uint32_t dib;  // Zero denotes a hit, otherwise the insertion distance.
+        };
+
+        position locate(const Key& key, size_t hash) const {
+            size_t slot  = hash & data.h.mask;
+            uint32_t dib = 1;
+            while (dib <= data.buckets[slot].dib) {
+                if (dib == data.buckets[slot].dib && KeyEqual::operator()(key, data.buckets[slot].key)) {
+                    return { slot, 0 };
+                }
+                slot = (slot + 1) & data.h.mask;
+                ++dib;
+            }
+            return { slot, dib };
+        }
+
+        const bucket* find_bucket(const Key& key) const {
+            if (empty()) {
+                return nullptr;
+            }
+            auto [slot, dib] = locate(key, hash_key(key));
+            return dib ? nullptr : &data.buckets[slot];
+        }
+
+        // During rehash the key is known to be absent.
+        static position insertion_point(const rawdata& table, size_t hash) noexcept {
+            size_t slot  = hash & table.h.mask;
+            uint32_t dib = 1;
+            while (dib <= table.buckets[slot].dib) {
+                slot = (slot + 1) & table.h.mask;
+                ++dib;
+            }
+            return { slot, dib };
+        }
+
+        static void place(rawdata& table, position pos, bucket& value) noexcept {
+            // Shift the suffix one slot towards the next hole, keeping keys
+            // in home-slot order even when the cluster wraps around.
+            auto* buckets     = table.buckets;
+            const size_t mask = table.h.mask;
+            size_t hole       = pos.slot;
+            while (buckets[hole].dib) {
+                hole = (hole + 1) & mask;
+            }
+            while (hole != pos.slot) {
+                const size_t prev = (hole - 1) & mask;
+                buckets[hole].take(buckets[prev], buckets[prev].dib + 1);
+                hole = prev;
+            }
+            buckets[pos.slot].take(value, pos.dib);
+        }
+
+        template <typename... Args>
+        std::pair<bool, bucket*> emplace(const Key& key, Args&&... args) {
+            const size_t hash = hash_key(key);
+            auto pos          = empty() ? position { hash & data.h.mask, 1 } : locate(key, hash);
+            if (pos.dib == 0) {
+                return { true, &data.buckets[pos.slot] };
+            }
+            // The arguments can refer to entries in this table.
+            bucket value;
+            value.init(key, std::forward<Args>(args)...);
+            if (size() == data.h.maxsize) {
+                reserve(size() + 1);
+                pos = insertion_point(data, hash);
+            }
+            place(data, pos, value);
+            ++data.h.size;
+            return { false, &data.buckets[pos.slot] };
+        }
     };
 
     template <typename Key, typename KeyHash = flatmap_hash<Key>, typename KeyEqual = std::equal_to<Key>>
-    class flatset : public flatmap<Key, void, KeyHash, KeyEqual> {
-    private:
-        using key_type = Key;
-        using mybase   = flatmap<Key, void, KeyHash, KeyEqual>;
-
-    public:
-        bool insert(const key_type& key) {
-            return mybase::insert(key, 0);
-        }
-    };
+    using flatset = flatmap<Key, void, KeyHash, KeyEqual>;
 }
