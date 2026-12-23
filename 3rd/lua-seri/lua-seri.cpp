@@ -18,6 +18,7 @@
 #include <stdint.h>
 #include <assert.h>
 #include <string.h>
+#include "lua-seri.h"
 
 #define TYPE_BOOLEAN 0
 
@@ -765,9 +766,14 @@ unpack_one(lua_State *L, struct read_block *rb) {
 }
 
 static void *
-seri(struct block *b, int len) {
-	uint8_t * buffer = (uint8_t *)malloc(len + 5);
-    buffer[len + 4] = '\0';
+seri(struct block *b, int len, size_t prefix) {
+	if (len < 0 || prefix > SIZE_MAX - (size_t)len - 5)
+		return NULL;
+	uint8_t * base = (uint8_t *)malloc(prefix + len + 5);
+	if (base == NULL)
+		return NULL;
+	uint8_t * buffer = base + prefix;
+	buffer[(size_t)len + 4] = '\0';
 	memcpy(buffer, &len, 4);	// write length
 	uint8_t * ptr = buffer + 4;
 	while(len>0) {
@@ -782,7 +788,7 @@ seri(struct block *b, int len) {
 		}
 	}
 
-	return buffer;
+	return base;
 }
 
 int
@@ -820,10 +826,10 @@ seri_unpack_(lua_State *L) {
 }
 
 int
-seri_unpackptr(lua_State *L, void *buffer) {
+seri_unpackptr(lua_State *L, void *buffer, size_t prefix) {
 	int top = lua_gettop(L);
 	lua_pushcfunction(L, seri_unpack_);
-	lua_pushlightuserdata(L, buffer);
+	lua_pushlightuserdata(L, (char *)buffer + prefix);
 	int err = lua_pcall(L, 1, LUA_MULTRET, 0);
 	free(buffer);
 	if (err != LUA_OK) {
@@ -845,7 +851,7 @@ seri_unpackstr(lua_State *L) {
 }
 
 void *
-seri_pack(lua_State *L, int from, int *sz) {
+seri_pack(lua_State *L, int from, int *sz, size_t prefix) {
 	struct block temp;
 	temp.next = NULL;
 	struct write_block wb;
@@ -854,19 +860,20 @@ seri_pack(lua_State *L, int from, int *sz) {
 	pack_from(L,&wb,from);
 	assert(wb.head == &temp);
 
-	void * buffer = seri(&temp, wb.len);
-
+	void * buffer = seri(&temp, wb.len, prefix);
 	if (sz) {
 		*sz = wb.len + 4;
 	}
 
 	wb_free(&wb);
+	if (buffer == NULL)
+		luaL_error(L, "Cannot allocate serialized data");
 
 	return buffer;
 }
 
 void *
-seri_packstring(const char * str, int sz) {
+seri_packstring(const char * str, int sz, size_t prefix) {
 	struct block temp;
 	temp.next = NULL;
 	struct write_block wb;
@@ -875,7 +882,7 @@ seri_packstring(const char * str, int sz) {
 	wb_string(&wb, str, sz);
 	assert(wb.head == &temp);
 
-	void * buffer = seri(&temp, wb.len);
+	void * buffer = seri(&temp, wb.len, prefix);
 
 	wb_free(&wb);
 
