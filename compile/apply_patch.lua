@@ -143,28 +143,53 @@ function M.setup(srcdir, patches)
             end
         else
             -- 其余平台（含 windows 上的 sh）：整条命令交给 sh
-            local parts = {}
-            if #restore > 0 then
-                local srcs = {}
-                for _, name in ipairs(restore) do
-                    srcs[#srcs+1] = srcrel.."/"..name
-                end
-                parts[#parts+1] = ("cp -f %s %s/"):format(table.concat(srcs, " "), dstdir)
-            end
-            for _, name in ipairs(created) do
-                parts[#parts+1] = ("rm -f %s/%s"):format(dstdir, name)
-            end
-            for _, patchfile in ipairs(patchfiles) do
-                parts[#parts+1] = ("git apply --directory=%s %s"):format(dstdir, rel(patchfile))
-            end
-            local command = table.concat(parts, " && ")
             if lm.hostos == "windows" then
+                local parts = {}
+                if #restore > 0 then
+                    local srcs = {}
+                    for _, name in ipairs(restore) do
+                        srcs[#srcs+1] = srcrel.."/"..name
+                    end
+                    parts[#parts+1] = ("cp -f %s %s/"):format(table.concat(srcs, " "), dstdir)
+                end
+                for _, name in ipairs(created) do
+                    parts[#parts+1] = ("rm -f %s/%s"):format(dstdir, name)
+                end
+                for _, patchfile in ipairs(patchfiles) do
+                    parts[#parts+1] = ("git apply --directory=%s %s"):format(dstdir, rel(patchfile))
+                end
+                local command = table.concat(parts, " && ")
                 -- windows 上经 cmd 执行命令，需显式加引号：cmd 会解释 &&，
                 -- 且 quotearg 不会加引号（sh -c 否则只吃到第一个词）
                 args = { "sh", "-c", '"'..command..'"' }
             else
-                -- 非 windows 平台 ninja 自己用 sh -c 执行，整条命令作为单个参数
-                args = { command }
+                -- 非 windows：ninja 本身经 sh -c 执行规则命令，这里按 token 拆开
+                -- 传入，避免依赖 luamake 对整条命令的引号处理（新版 quotearg 会
+                -- 给含空格的单个参数整体加双引号，使 shell 把整条命令当成一个
+                -- 可执行文件名而报 127）。
+                args = {}
+                local function add(list)
+                    if #args > 0 then
+                        args[#args+1] = "&&"
+                    end
+                    for _, v in ipairs(list) do
+                        args[#args+1] = v
+                    end
+                end
+                if #restore > 0 then
+                    local cp = { "cp", "-f" }
+                    for _, name in ipairs(restore) do
+                        cp[#cp+1] = srcrel.."/"..name
+                    end
+                    cp[#cp+1] = dstdir.."/"
+                    add(cp)
+                end
+                for _, name in ipairs(created) do
+                    add { "rm", "-f", dstdir.."/"..name }
+                end
+                for _, patchfile in ipairs(patchfiles) do
+                    add { "git", "apply", "--directory="..dstdir, rel(patchfile) }
+                end
             end
         end
 

@@ -175,5 +175,5 @@ jobs:
             cd luamake
             ./compile/build.sh notest
             cd ..
-            ./luamake/luamake -noetst
+            ./luamake/luamake -notest
             ./luamake/luamake test -v
