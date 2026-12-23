@@ -168,6 +168,18 @@ function m.test_event_cancel_iterator()
     assert(op == async.OP_EVENT and token == nil)
 end
 
+function m.test_event_cancel_without_token()
+    local as <close> = assert(async.create(1))
+    local ev = async.event()
+    assert(as:associate(ev))
+    assert(ev:set())
+    as:cancel(ev)
+    assert(as:associate(ev, false))
+    local op, token = wait_completion(as)
+    assert(op == async.OP_EVENT and token == false)
+    assert(as:poll()() == nil)
+end
+
 function m.test_event_gc()
     local as <close> = assert(async.create(1))
     local weak = setmetatable({}, { __mode = "v" })

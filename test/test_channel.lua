@@ -21,6 +21,17 @@ function test_channel:test_create()
     channel.destroy "test"
 end
 
+function test_channel:test_destroy_with_pending_messages()
+    local box = channel.create "test"
+    box:push(true)
+    channel.destroy "test"
+    lt.assertEquals(box:pop(), false)
+    -- A writer can still hold the old box after the name is removed.
+    box:push(true)
+    box = nil
+    collectgarbage "collect"
+end
+
 function test_channel:test_reset_1()
     lt.assertIsNil(channel.query "test")
     channel.create "test"

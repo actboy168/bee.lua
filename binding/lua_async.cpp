@@ -507,37 +507,31 @@ namespace bee::lua_async {
         return p ? lua::udata_align<async::event>(p) : nullptr;
     }
 
-    // Persistent references live on the loop userdata, including tokens that
-    // refer back to the loop. An external source is kept alive by its owner.
-    bool associate_event(lua_State* L, int index, async::event& ev, int token, int source) {
-        auto& as = lua::checkudata<lua_async>(L, index);
-        if (as.next_event == LUA_MAXINTEGER) return false;
-        const auto id = as.next_event + 1;
-        if (!as.handle->associate(ev, static_cast<uint64_t>(id))) return false;
-        as.next_event = id;
-        if (lua_getiuservalue(L, index, 2) == LUA_TNIL) {
-            lua_pop(L, 1);
-            lua_newtable(L);
-            lua_pushvalue(L, -1);
-            lua_setiuservalue(L, index, 2);
-        }
-        if (source) {
-            lua_pushvalue(L, source);
-            lua_pushinteger(L, id);
-            lua_rawset(L, -3);
-        }
-        lua_createtable(L, 1, 0);
-        lua_pushvalue(L, token);
-        lua_rawseti(L, -2, 1);
-        lua_rawseti(L, -2, id);
-        lua_pop(L, 1);
-        return true;
-    }
-
     static int async_associate(lua_State* L) {
         if (auto* ev = test_event(L, 2)) {
+            auto& as = lua::checkudata<lua_async>(L, 1);
+            if (as.next_event == LUA_MAXINTEGER || !as.handle->associate(*ev, as.next_event + 1)) {
+                lua_pushboolean(L, 0);
+                return 1;
+            }
+            const auto id = ++as.next_event;
+            // Keep both directions on the loop so tokens may refer back to it.
             lua_settop(L, 3);
-            lua_pushboolean(L, associate_event(L, 1, *ev, 3, 2));
+            if (lua_getiuservalue(L, 1, 2) == LUA_TNIL) {
+                lua_pop(L, 1);
+                lua_newtable(L);
+                lua_pushvalue(L, -1);
+                lua_setiuservalue(L, 1, 2);
+            }
+            lua_pushvalue(L, 2);
+            lua_pushinteger(L, id);
+            lua_rawset(L, -3);
+            // A nil token still needs an entry until cancellation.
+            lua_createtable(L, 1, 0);
+            lua_pushvalue(L, 3);
+            lua_rawseti(L, -2, 1);
+            lua_rawseti(L, -2, id);
+            lua_pushboolean(L, 1);
             return 1;
         }
 #if defined(_WIN32)

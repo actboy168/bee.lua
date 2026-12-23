@@ -18,6 +18,9 @@ namespace bee::lua_channel {
     public:
         using box = std::shared_ptr<channel>;
 
+        ~channel() noexcept {
+            free_messages();
+        }
         bool init() noexcept {
             return ev.open();
         }
@@ -44,15 +47,18 @@ namespace bee::lua_channel {
         }
         void clear() noexcept {
             std::unique_lock<spinlock> lk(mutex);
-            while (!queue.empty()) {
-                void* data = queue.front();
-                free(data);
-                queue.pop();
-            }
+            free_messages();
             ev.clear();
         }
 
     private:
+        void free_messages() noexcept {
+            while (!queue.empty()) {
+                free(queue.front());
+                queue.pop();
+            }
+        }
+
         std::queue<void*> queue;
         spinlock mutex;
         net::event ev;
