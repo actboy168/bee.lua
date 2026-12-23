@@ -27,6 +27,13 @@
 extern char** environ;
 #endif
 
+#if defined(__NetBSD__)
+#    include <sys/param.h>
+#    if __NetBSD_Version__ < 1003000000 || (__NetBSD_Version__ >= 1100000000 && __NetBSD_Version__ < 1101000000)
+#        define BEE_NETBSD_POSIX_SPAWN_BROKEN 1
+#    endif
+#endif
+
 namespace bee::subprocess {
 
     namespace {
@@ -266,6 +273,12 @@ namespace bee::subprocess {
             return false;
         }
         args.push(nullptr);
+
+#if defined(BEE_NETBSD_POSIX_SPAWN_BROKEN)
+        // NetBSD 旧版本的 posix_spawn 存在挂死/栈基址缺陷（PR kern/59175、kern/60653），
+        // 10.3 与 11.1 已修复，旧版本回退到 fork/exec。
+        return fork_exec(args, cwd);
+#endif
 
         if (!cwd.empty() && !spawn_addchdir) {
             return fork_exec(args, cwd);
