@@ -214,6 +214,13 @@ namespace bee {
         }
 
         bool erase(const Key& key) {
+            return erase_if(key, [](const auto&) { return true; });
+        }
+
+        // On a hit, pass the mapped value (or the const key for a set) to
+        // pred before moving any entries. Do not modify the table in pred.
+        template <typename Predicate>
+        bool erase_if(const Key& key, Predicate&& pred) {
             if (empty()) {
                 return false;
             }
@@ -222,6 +229,13 @@ namespace bee {
                 return false;
             }
             auto* buckets = data.buckets;
+            if constexpr (is_set) {
+                if (!pred(std::as_const(buckets[slot].key))) {
+                    return false;
+                }
+            } else if (!pred(buckets[slot].obj)) {
+                return false;
+            }
             buckets[slot].reset();
             size_t next = (slot + 1) & data.h.mask;
             while (buckets[next].dib > 1) {

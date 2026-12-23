@@ -53,6 +53,38 @@ namespace {
         CHECK(m.size() == 256 && *m.find(511) == 512);
     }
 
+    void conditional_erase() {
+        struct counting_hash {
+            unsigned& calls;
+            size_t operator()(unsigned) const noexcept {
+                ++calls;
+                return 7;  // Force a cluster across the end of the array.
+            }
+        };
+        unsigned hashes = 0, calls = 0;
+        bee::flatmap<unsigned, unsigned, counting_hash> m(counting_hash { hashes });
+        auto matches = [&](unsigned& value) {
+            ++calls;
+            return value == 10;
+        };
+        CHECK(!m.erase_if(1, matches) && calls == 0);
+        CHECK(m.insert(1, 10) && m.insert(2, 20) && m.insert(3, 30));
+        CHECK(!m.erase_if(4, matches) && calls == 0);
+        CHECK(!m.erase_if(2, matches) && calls == 1);
+        CHECK(m.size() == 3 && *m.find(2) == 20);
+        hashes = 0;
+        CHECK(m.erase_if(1, matches) && calls == 2 && hashes == 1);
+        CHECK(m.size() == 2 && !m.contains(1) && *m.find(2) == 20 && *m.find(3) == 30);
+
+        bee::flatset<unsigned> s;
+        CHECK(s.insert(1));
+        CHECK(s.erase_if(1, [](auto& key) {
+            static_assert(std::is_same_v<decltype(key), const unsigned&>);
+            return key == 1;
+        }));
+        CHECK(s.empty());
+    }
+
     struct alignas(64) tracked {
         static inline int live = 0;
         int value;
@@ -223,6 +255,7 @@ namespace {
 
 int main() {
     collisions();
+    conditional_erase();
     lifetime();
     CHECK(tracked::live == 0);
     failed_rehash();
