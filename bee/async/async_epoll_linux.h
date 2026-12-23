@@ -33,6 +33,7 @@ namespace bee::async {
         int poll(const span<io_completion>& completions) override;
         int wait(const span<io_completion>& completions, int timeout) override;
         void stop() override;
+        using async::cancel;
         void cancel(net::fd_t fd) override;
 
         struct pending_op {
@@ -57,7 +58,7 @@ namespace bee::async {
         };
 
     private:
-        int m_epfd;
+        int drain(const span<io_completion>& completions, int timeout);
         std::deque<io_completion> m_sync_completions;
         std::unordered_map<net::fd_t, fd_state> m_fd_states;
 

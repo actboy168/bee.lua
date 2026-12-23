@@ -71,6 +71,157 @@ function m.test_enum()
     lt.assertEquals(ERROR ~= CANCEL, true)
 end
 
+function m.test_event()
+    local as <close> = assert(async.create(1))
+    local other <close> = assert(async.create(1))
+    local ev = async.event()
+    local tag = {}
+    assert(ev:set())
+    assert(as:associate(ev, tag))
+    assert(not as:associate(ev, "duplicate"))
+    assert(not other:associate(ev, "other"))
+    other:cancel(ev)
+    for i = 1, 3 do
+        if i > 1 then
+            for _ = 1, 10 do assert(ev:set()) end
+        end
+        local op, token, status, bytes, errcode = wait_completion(as)
+        lt.assertEquals(op, async.OP_EVENT)
+        assert(token == tag)
+        lt.assertEquals(status, SUCCESS)
+        lt.assertEquals(bytes, 0)
+        lt.assertEquals(errcode, 0)
+        assert(as:poll()() == nil)
+    end
+    assert(ev:set())
+    as:cancel(ev)
+    as:cancel(ev)
+    assert(as:associate(ev, "new"))
+    local op, token = wait_completion(as)
+    assert(op == async.OP_EVENT and token == "new")
+    assert(as:poll()() == nil)
+    assert(ev:set())
+    as:stop()
+    assert(not as:associate(ev, tag))
+    assert(other:associate(ev, false))
+    op, token = wait_completion(other)
+    assert(op == async.OP_EVENT and token == false)
+end
+
+function m.test_event_batch()
+    -- A full output span must leave the remaining sources ready.
+    local as <close> = assert(async.create(1))
+    local events = {}
+    for i = 1, 64 do
+        local ev = async.event()
+        events[i] = ev
+        assert(as:associate(ev, i))
+        assert(ev:set())
+        assert(ev:set())
+    end
+    for _, i in ipairs { 1, 19, 64 } do
+        as:cancel(events[i])
+        assert(as:associate(events[i], i + 100))
+    end
+    local seen = {}
+    for _ = 1, 64 do
+        local op, token = wait_completion(as)
+        assert(op == async.OP_EVENT and not seen[token])
+        seen[token] = true
+    end
+    for i = 1, 64 do
+        assert(seen[(i == 1 or i == 19 or i == 64) and i + 100 or i])
+    end
+    assert(as:poll()() == nil)
+end
+
+function m.test_event_rebind()
+    local as <close> = assert(async.create(1))
+    local ev = async.event()
+    -- Keep a single pending notification across descriptor reuse and
+    -- cancelled completion packets. Only the last binding may receive it.
+    assert(ev:set())
+    for i = 1, 128 do
+        assert(as:associate(ev, i))
+        as:cancel(ev)
+    end
+    assert(as:associate(ev, "last"))
+    local op, token = as:wait(1000)()
+    assert(op == async.OP_EVENT and token == "last")
+    assert(as:poll()() == nil)
+    assert(ev:set())
+    op, token = wait_completion(as)
+    assert(op == async.OP_EVENT and token == "last")
+end
+
+function m.test_event_cancel_iterator()
+    local as <close> = assert(async.create(4))
+    local ev = async.event()
+    assert(as:associate(ev, "old"))
+    assert(ev:set())
+    local iter = as:wait(1000)
+    as:cancel(ev)
+    assert(as:associate(ev))
+    assert(iter() == nil)
+    assert(ev:set())
+    local op, token = wait_completion(as)
+    assert(op == async.OP_EVENT and token == nil)
+end
+
+function m.test_event_gc()
+    local as <close> = assert(async.create(1))
+    local weak = setmetatable({}, { __mode = "v" })
+    do
+        local ev, tag = async.event(), {}
+        weak[1], weak[2] = ev, tag
+        assert(as:associate(ev, tag))
+    end
+    collectgarbage "collect"
+    assert(weak[1] and weak[2])
+    assert(weak[1]:set())
+    do
+        local op, token = wait_completion(as)
+        assert(op == async.OP_EVENT and token == weak[2])
+    end
+    as:cancel(weak[1])
+    collectgarbage "collect"
+    collectgarbage "collect"
+    assert(not weak[1] and not weak[2])
+
+    local ev = async.event()
+    do
+        local temp = assert(async.create(1))
+        weak[3] = temp
+        assert(temp:associate(ev, { temp }))
+    end
+    collectgarbage "collect"
+    collectgarbage "collect"
+    assert(not weak[3])
+    assert(as:associate(ev, "live"))
+end
+
+function m.test_event_io()
+    local as <close> = assert(async.create(2))
+    local sfd <close> = SimpleServer(as, "tcp", "127.0.0.1", 0)
+    local cfd <close> = SimpleClient(as, "tcp", sfd:info "socket")
+    local fd <close> = wait_accept(as, sfd)
+    local ev = async.event()
+    assert(as:associate(ev, "event"))
+    assert(as:submit_poll(fd, "poll"))
+    assert(cfd:send("x"))
+    assert(ev:set())
+    local seen = {}
+    local start = time.monotonic()
+    while not (seen.event and seen.poll) and time.monotonic() - start < 1000 do
+        for op, token, status in as:wait(100) do
+            assert(status == SUCCESS and not seen[token])
+            seen[token] = op
+        end
+    end
+    assert(seen.event == async.OP_EVENT and seen.poll == async.OP_POLL)
+    assert(fd:recv(1) == "x")
+end
+
 --- 测试 poll 在没有完成事件时返回空
 function m.test_poll_empty()
     local as <close> = assert(async.create(64))

@@ -10,8 +10,7 @@
 
 namespace bee::async {
 
-    async_epoll::async_epoll()
-        : m_epfd(-1) {
+    async_epoll::async_epoll() {
         m_epfd = epoll_create1(EPOLL_CLOEXEC);
     }
 
@@ -378,15 +377,9 @@ namespace bee::async {
         return produced;
     }
 
-    static int drain_epoll(
-        int epfd,
-        const span<io_completion>& completions,
-        int timeout_ms,
-        std::unordered_map<net::fd_t, async_epoll::fd_state>& fd_states
-    ) {
-        constexpr int kMaxEvents = 64;
+    int async_epoll::drain(const span<io_completion>& completions, int timeout_ms) {
         struct epoll_event events[kMaxEvents];
-        int nfds = epoll_wait(epfd, events, kMaxEvents, timeout_ms);
+        int nfds = epoll_wait(m_epfd, events, kMaxEvents, timeout_ms);
         if (nfds <= 0) {
             return 0;
         }
@@ -396,8 +389,12 @@ namespace bee::async {
             uint32_t ev  = events[i].events;
             net::fd_t fd = static_cast<net::fd_t>(events[i].data.fd);
 
-            auto it = fd_states.find(fd);
-            if (it == fd_states.end()) continue;
+            if (fd < 0) {
+                if (consume_event(~fd, completions[count])) ++count;
+                continue;
+            }
+            auto it = m_fd_states.find(fd);
+            if (it == m_fd_states.end()) continue;
             auto& state = it->second;
 
             // Propagate errors to both directions.
@@ -408,17 +405,17 @@ namespace bee::async {
             // Process read direction.
             if ((ev & EPOLLIN) && state.read_op) {
                 io_completion c;
-                if (process_read_op(epfd, fd, state, fd_states, c)) {
+                if (process_read_op(m_epfd, fd, state, m_fd_states, c)) {
                     completions[count++] = c;
                 }
             }
 
             // Process write direction (re-lookup in case erase happened above).
             if (count < static_cast<int>(completions.size()) && (ev & EPOLLOUT)) {
-                auto it2 = fd_states.find(fd);
-                if (it2 != fd_states.end() && it2->second.write_op) {
+                auto it2 = m_fd_states.find(fd);
+                if (it2 != m_fd_states.end() && it2->second.write_op) {
                     io_completion c;
-                    if (process_write_op(epfd, fd, it2->second, fd_states, c)) {
+                    if (process_write_op(m_epfd, fd, it2->second, m_fd_states, c)) {
                         completions[count++] = c;
                     }
                 }
@@ -438,8 +435,7 @@ namespace bee::async {
             return count;
         }
 
-        count += drain_epoll(m_epfd, span<io_completion>(completions.data() + count, completions.size() - count), 0, m_fd_states);
-        return count;
+        return count + drain({ completions.data() + count, completions.size() - count }, 0);
     }
 
     int async_epoll::wait(const span<io_completion>& completions, int timeout) {
@@ -453,11 +449,11 @@ namespace bee::async {
             return count;
         }
 
-        count += drain_epoll(m_epfd, completions, timeout, m_fd_states);
-        return count;
+        return drain(completions, timeout);
     }
 
     void async_epoll::stop() {
+        close_events();
         if (m_epfd >= 0) {
             close(m_epfd);
             m_epfd = -1;

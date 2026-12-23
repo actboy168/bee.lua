@@ -28,11 +28,17 @@ namespace bee::async {
         int poll(const span<io_completion>& completions) override;
         int wait(const span<io_completion>& completions, int timeout) override;
         void stop() override;
+        using async::cancel;
         void cancel(net::fd_t fd) override;
 
         bool valid() const noexcept { return m_ring != nullptr; }
 
     private:
+        friend class async;
+        static bool supports_msg_ring(int fd) noexcept;
+        static bool send_msg(int fd, uintptr_t key) noexcept;
+        int drain_events(const span<io_completion>& out) noexcept;
+        bool m_event_armed = false;
         io_uring* m_ring;  // nullptr if ring initialisation failed
 
         int harvest_cqes(const span<io_completion>& completions) noexcept;

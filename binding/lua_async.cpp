@@ -28,6 +28,7 @@ namespace bee::lua_async {
         luaref refs = nullptr;
         int i = 0;
         int n = 0;
+        lua_Integer next_event = 0;
         dynarray<async::io_completion> completions;
         lua_async(size_t max_completions)
             : completions(max_completions) {}
@@ -179,6 +180,20 @@ namespace bee::lua_async {
 
         const auto& c = as.completions[as.i];
         as.i++;
+        if (c.op == async::async_op::event) {
+            // A cancelled registration can still be in the current iterator.
+            if (lua_getiuservalue(L, lua_upvalueindex(1), 2) == LUA_TNIL ||
+                lua_rawgeti(L, -1, static_cast<lua_Integer>(c.request_id)) == LUA_TNIL) {
+                lua_settop(L, 0);
+                goto again;
+            }
+            lua_pushinteger(L, static_cast<lua_Integer>(std::to_underlying(c.op)));
+            lua_rawgeti(L, -2, 1);
+            lua_pushinteger(L, static_cast<lua_Integer>(std::to_underlying(c.status)));
+            lua_pushinteger(L, 0);
+            lua_pushinteger(L, 0);
+            return 5;
+        }
         int buf_r   = get_buf_ref(c.request_id);
         int udata_r = get_udata_ref(c.request_id);
 
@@ -476,7 +491,55 @@ namespace bee::lua_async {
         return 1;
     }
 
+    static int event_create(lua_State* L) {
+        lua::newudata<async::event>(L);
+        return 1;
+    }
+
+    static int event_set(lua_State* L) {
+        auto& ev = lua::checkudata<async::event>(L, 1);
+        lua_pushboolean(L, ev.set());
+        return 1;
+    }
+
+    static async::event* test_event(lua_State* L, int idx) {
+        void* p = luaL_testudata(L, idx, reflection::name_v<async::event>.data());
+        return p ? lua::udata_align<async::event>(p) : nullptr;
+    }
+
+    // Persistent references live on the loop userdata, including tokens that
+    // refer back to the loop. An external source is kept alive by its owner.
+    bool associate_event(lua_State* L, int index, async::event& ev, int token, int source) {
+        auto& as = lua::checkudata<lua_async>(L, index);
+        if (as.next_event == LUA_MAXINTEGER) return false;
+        const auto id = as.next_event + 1;
+        if (!as.handle->associate(ev, static_cast<uint64_t>(id))) return false;
+        as.next_event = id;
+        if (lua_getiuservalue(L, index, 2) == LUA_TNIL) {
+            lua_pop(L, 1);
+            lua_newtable(L);
+            lua_pushvalue(L, -1);
+            lua_setiuservalue(L, index, 2);
+        }
+        if (source) {
+            lua_pushvalue(L, source);
+            lua_pushinteger(L, id);
+            lua_rawset(L, -3);
+        }
+        lua_createtable(L, 1, 0);
+        lua_pushvalue(L, token);
+        lua_rawseti(L, -2, 1);
+        lua_rawseti(L, -2, id);
+        lua_pop(L, 1);
+        return true;
+    }
+
     static int async_associate(lua_State* L) {
+        if (auto* ev = test_event(L, 2)) {
+            lua_settop(L, 3);
+            lua_pushboolean(L, associate_event(L, 1, *ev, 3, 2));
+            return 1;
+        }
 #if defined(_WIN32)
         auto& as     = lua::checkudata<lua_async>(L, 1);
         net::fd_t fd = checkfd_any(L, 2);
@@ -511,23 +574,35 @@ namespace bee::lua_async {
     }
 
     static int async_cancel(lua_State* L) {
-        auto& as     = lua::checkudata<lua_async>(L, 1);
-        net::fd_t fd = lua_socket::checkfd(L, 2);
-        as.handle->cancel(fd);
-        return 0;
-    }
-
-    static int async_stop(lua_State* L) {
         auto& as = lua::checkudata<lua_async>(L, 1);
-        as.handle->stop();
-        lua_pushboolean(L, 1);
-        return 1;
+        if (auto* ev = test_event(L, 2)) {
+            if (lua_getiuservalue(L, 1, 2) == LUA_TNIL) return 0;
+            lua_pushvalue(L, 2);
+            if (lua_rawget(L, -2) == LUA_TNIL) return 0;
+            as.handle->cancel(*ev);
+            lua_pushnil(L);
+            lua_rawset(L, -3);
+            lua_pushvalue(L, 2);
+            lua_pushnil(L);
+            lua_rawset(L, -3);
+            return 0;
+        }
+        as.handle->cancel(lua_socket::checkfd(L, 2));
+        return 0;
     }
 
     static int async_mt_close(lua_State* L) {
         auto& as = lua::checkudata<lua_async>(L, 1);
         as.handle->stop();
+        lua_pushnil(L);
+        lua_setiuservalue(L, 1, 2);
         return 0;
+    }
+
+    static int async_stop(lua_State* L) {
+        async_mt_close(L);
+        lua_pushboolean(L, 1);
+        return 1;
     }
 
     // ---- read_buf (readbuf) methods ----
@@ -673,6 +748,7 @@ namespace bee::lua_async {
     static int luaopen(lua_State* L) {
         struct luaL_Reg l[] = {
             { "create", async_create },
+            { "event", event_create },
             { "readbuf", async_readbuf_create },
             { "writebuf", async_writebuf_create },
             { NULL, NULL },
@@ -695,6 +771,7 @@ namespace bee::lua_async {
         SETENUM(OP_FILE_READ, async::async_op::file_read);
         SETENUM(OP_FILE_WRITE, async::async_op::file_write);
         SETENUM(OP_POLL, async::async_op::fd_poll);
+        SETENUM(OP_EVENT, async::async_op::event);
 #undef SETENUM
         return 1;
     }
@@ -705,8 +782,17 @@ DEFINE_LUAOPEN(async)
 namespace bee::lua {
     template <>
     struct udata<lua_async::lua_async> {
-        static inline int nupvalue   = 1;
+        static inline int nupvalue   = 2;
         static inline auto metatable = bee::lua_async::metatable;
+    };
+    template <>
+    struct udata<async::event> {
+        static inline auto metatable = [](lua_State* L) {
+            lua_newtable(L);
+            lua_pushcfunction(L, lua_async::event_set);
+            lua_setfield(L, -2, "set");
+            lua_setfield(L, -2, "__index");
+        };
     };
     template <>
     struct udata<async::read_buf> {

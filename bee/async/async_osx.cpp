@@ -9,6 +9,20 @@
 
 namespace bee::async {
 
+    bool async::register_event(uintptr_t&) noexcept {
+        return m_queue && m_signal;
+    }
+
+    void async::unregister_event(uintptr_t) noexcept {}
+
+    bool async::post_event(uintptr_t key) noexcept {
+        // Queue only the key. The source can be cancelled before this runs.
+        dispatch_async(m_queue, ^{
+            enqueue_completion({ key, async_status::success, async_op::event, 0, 0 });
+        });
+        return true;
+    }
+
     async::async()
         : m_queue(dispatch_queue_create("bee.async.gcd", DISPATCH_QUEUE_SERIAL))
         , m_signal(dispatch_semaphore_create(0))
@@ -23,10 +37,18 @@ namespace bee::async {
         dispatch_semaphore_signal(m_signal);
     }
 
-    int async::drain(const span<io_completion>& completions) {
+    int async::drain(const span<io_completion>& completions, bool waited) {
         int count = 0;
         while (!m_completions.empty() && count < static_cast<int>(completions.size())) {
-            completions[count++] = m_completions.front();
+            // One permit per item, including cancelled registrations.
+            if (!waited) dispatch_semaphore_wait(m_signal, DISPATCH_TIME_NOW);
+            waited = false;
+            const auto& c = m_completions.front();
+            if (c.op != async_op::event) {
+                completions[count++] = c;
+            } else if (complete_event(static_cast<uintptr_t>(c.request_id), completions[count])) {
+                ++count;
+            }
             m_completions.pop_front();
         }
         return count;
@@ -308,28 +330,27 @@ namespace bee::async {
     }
 
     int async::poll(const span<io_completion>& completions) {
-        __block int count = 0;
-        dispatch_sync(m_queue, ^{ count = drain(completions); });
-        for (int i = 0; i < count; ++i)
-            dispatch_semaphore_wait(m_signal, DISPATCH_TIME_NOW);
-        return count;
+        return wait(completions, 0);
     }
 
     int async::wait(const span<io_completion>& completions, int timeout) {
-        dispatch_time_t when = (timeout < 0)
-            ? DISPATCH_TIME_FOREVER
-            : dispatch_time(DISPATCH_TIME_NOW, static_cast<int64_t>(timeout) * NSEC_PER_MSEC);
-        if (dispatch_semaphore_wait(m_signal, when) != 0) return 0;
+        if (completions.empty() || !m_signal) return 0;
+        if (timeout != 0) {
+            dispatch_time_t when = (timeout < 0)
+                ? DISPATCH_TIME_FOREVER
+                : dispatch_time(DISPATCH_TIME_NOW, static_cast<int64_t>(timeout) * NSEC_PER_MSEC);
+            if (dispatch_semaphore_wait(m_signal, when) != 0) return 0;
+        }
+        // A non-blocking poll must also see posts already dispatched to m_queue.
         __block int count = 0;
-        dispatch_sync(m_queue, ^{ count = drain(completions); });
-        for (int i = 1; i < count; ++i)
-            dispatch_semaphore_wait(m_signal, DISPATCH_TIME_NOW);
+        dispatch_sync(m_queue, ^{ count = drain(completions, timeout != 0); });
         return count;
     }
 
     void async::stop() {
         if (!m_stopped) {
             m_stopped = true;
+            close_events();
             // Cancel all fd sources.
             for (auto& [fd, s] : m_fd_map) {
                 if (s->read_src)  { if (!s->r.pending) dispatch_resume(s->read_src);  dispatch_source_cancel(s->read_src);  }

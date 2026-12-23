@@ -14,6 +14,7 @@
 ---@field OP_FILE_READ integer 文件读操作
 ---@field OP_FILE_WRITE integer 文件写操作
 ---@field OP_POLL integer poll 操作
+---@field OP_EVENT integer 持久事件通知，返回关联时传入的 udata
 local async = {}
 
 ---异步I/O实例对象
@@ -104,16 +105,32 @@ end
 function asfd:submit_poll(fd, udata)
 end
 
----将 socket 关联到当前异步I/O实例（仅 Windows/IOCP）
----必须在首次提交任何 I/O 操作之前调用
+---创建一个可在关联前置位的事件。
+---@return bee.async.event
+function async.event()
+end
+
+---@class bee.async.event
+local event = {}
+
+---置位事件。多次置位合并为一次通知，交付后可再次置位。
+---@return boolean # 通知成功或已置位时返回 true，系统通知失败时返回 false
+function event:set()
+end
+
+---将 socket 或事件关联到当前异步 I/O 实例。
+---Windows 上的 socket 需要在首次提交 I/O 前关联。
+---一个实例可同时监听多个事件，每个事件同一时刻只能关联一个实例。
+---每次通知由 wait 或 poll 返回 OP_EVENT、udata、SUCCESS、0、0，关联持续到 cancel 或 stop。
 ---@param fd bee.socket.fd socket 对象
----@return boolean # 成功返回true，失败返回false
+---@overload fun(self: bee.async.fd, ev: bee.async.event, udata?: any): boolean
+---@return boolean # 关联成功时返回 true，重复关联事件或关联失败时返回 false
 function asfd:associate(fd)
 end
 
----取消指定 socket 上的所有待处理 I/O 操作（仅 Windows/IOCP）
----通常在关闭 socket 前调用，以确保所有 overlapped 操作及时完成
----@param fd bee.socket.fd socket 对象
+---取消 socket 上的待处理 I/O，或解除事件与当前实例的关联。
+---尚未由 wait 或 poll 取出的事件保留置位状态，可以重新关联。
+---@param fd bee.socket.fd|bee.async.event
 function asfd:cancel(fd)
 end
 
@@ -130,7 +147,7 @@ end
 function asfd:wait(timeout)
 end
 
----停止异步实例
+---停止异步实例，解除所有事件关联。
 ---@return boolean
 function asfd:stop()
 end

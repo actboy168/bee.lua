@@ -8,9 +8,11 @@
 #endif
 
 #include <bee/async/async_types.h>
+#include <bee/async/event.h>
 #include <bee/net/fd.h>
 #include <bee/net/socket.h>
 #include <bee/sys/file_handle.h>
+#include <bee/utility/flatmap.h>
 #include <bee/utility/span.h>
 
 #include <cstddef>
@@ -29,6 +31,8 @@ namespace bee::async {
         async();
         ~async();
 
+        bool associate(event& ev, uint64_t request_id);
+        void cancel(event& ev) noexcept;
         bool submit_read(net::fd_t fd, span<const net::socket::iobuf> bufs, uint64_t request_id);
         bool submit_write(net::fd_t fd, span<const net::socket::iobuf> bufs, uint64_t request_id);
         bool submit_accept(net::fd_t listen_fd, uint64_t request_id);
@@ -65,6 +69,15 @@ namespace bee::async {
         };
 
     private:
+        int drain(const span<io_completion>& completions, DWORD timeout);
+        bool complete_event(uintptr_t key, io_completion& out) noexcept;
+        void close_events() noexcept;
+        friend class event;
+        bool register_event(uintptr_t& key) noexcept;
+        void unregister_event(uintptr_t key) noexcept;
+        bool post_event(uintptr_t key) noexcept;
+        uintptr_t m_next_key = 0;
+        flatmap<uintptr_t, event_registration> m_events;
         void* m_iocp;       // HANDLE
         void* m_connectex;  // LPFN_CONNECTEX
         void* m_acceptex;   // LPFN_ACCEPTEX

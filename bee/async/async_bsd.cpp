@@ -13,6 +13,54 @@
 
 namespace bee::async {
 
+#if defined(EVFILT_USER)
+    static bool update_event(int kq, uintptr_t key, unsigned flags, unsigned fflags) noexcept {
+        struct kevent change;
+        EV_SET(&change, key, EVFILT_USER, flags, fflags, 0, nullptr);
+        int rc;
+        do {
+            rc = kevent(kq, &change, 1, nullptr, 0, nullptr);
+        } while (rc < 0 && errno == EINTR);
+        return rc == 0;
+    }
+
+    bool async::register_event(uintptr_t& key) noexcept {
+        return update_event(m_kqfd, key, EV_ADD | EV_CLEAR, 0);
+    }
+
+    void async::unregister_event(uintptr_t key) noexcept {
+        update_event(m_kqfd, key, EV_DELETE, 0);
+    }
+
+    bool async::post_event(uintptr_t key) noexcept {
+        return update_event(m_kqfd, key, 0, NOTE_TRIGGER);
+    }
+#else
+    // Older kqueue headers lack user events. Only the sender uses the
+    // borrowed pipe pointer. The loop looks up readiness by descriptor.
+    bool async::register_event(uintptr_t& key) noexcept {
+        if (m_kqfd < 0) return false;
+        auto pipe = std::make_unique<net::event>();
+        if (!pipe->open()) return false;
+        const auto fd = pipe->fd();
+        struct kevent change;
+        EV_SET(&change, fd, EVFILT_READ, EV_ADD, 0, 0, nullptr);
+        if (kevent(m_kqfd, &change, 1, nullptr, 0, nullptr) < 0) return false;
+        key = reinterpret_cast<uintptr_t>(pipe.get());
+        m_pipes.insert(fd, std::move(pipe));
+        return true;
+    }
+
+    void async::unregister_event(uintptr_t key) noexcept {
+        m_pipes.erase(reinterpret_cast<net::event*>(key)->fd());
+    }
+
+    bool async::post_event(uintptr_t key) noexcept {
+        reinterpret_cast<net::event*>(key)->set();
+        return true;
+    }
+#endif
+
     async::async()
         : m_kqfd(-1) {
         m_kqfd = kqueue();
@@ -296,24 +344,37 @@ namespace bee::async {
         return true;
     }
 
-    static int drain_kqueue(int kqfd, const span<io_completion>& completions, int timeout_ms, std::unordered_set<async::pending_op*>& pending_ops) {
-        struct kevent events[async::kMaxEvents];
+    int async::drain(const span<io_completion>& completions, int timeout_ms) {
+        struct kevent events[kMaxEvents];
+        const int limit = completions.size() < kMaxEvents ? static_cast<int>(completions.size()) : kMaxEvents;
         int nev;
         if (timeout_ms < 0) {
-            nev = kevent(kqfd, nullptr, 0, events, async::kMaxEvents, nullptr);
+            nev = kevent(m_kqfd, nullptr, 0, events, limit, nullptr);
         } else {
             struct timespec ts;
             ts.tv_sec  = timeout_ms / 1000;
             ts.tv_nsec = (timeout_ms % 1000) * 1000000L;
-            nev        = kevent(kqfd, nullptr, 0, events, async::kMaxEvents, &ts);
+            nev        = kevent(m_kqfd, nullptr, 0, events, limit, &ts);
         }
         if (nev <= 0) {
             return 0;
         }
         int count = 0;
-        for (int i = 0; i < nev && count < static_cast<int>(completions.size()); ++i) {
+        for (int i = 0; i < nev; ++i) {
+            if (!events[i].udata) {
+#if defined(EVFILT_USER)
+                const auto key = events[i].ident;
+#else
+                auto* pipe = m_pipes.find(static_cast<net::fd_t>(events[i].ident));
+                if (!pipe) continue;
+                (*pipe)->clear();
+                const auto key = reinterpret_cast<uintptr_t>(pipe->get());
+#endif
+                if (complete_event(key, completions[count])) ++count;
+                continue;
+            }
             io_completion c;
-            if (handle_event(kqfd, events[i], pending_ops, c)) {
+            if (handle_event(m_kqfd, events[i], m_pending_ops, c)) {
                 completions[count++] = c;
             }
         }
@@ -331,8 +392,7 @@ namespace bee::async {
             return count;
         }
 
-        count += drain_kqueue(m_kqfd, span<io_completion>(completions.data() + count, completions.size() - count), 0, m_pending_ops);
-        return count;
+        return count + drain({ completions.data() + count, completions.size() - count }, 0);
     }
 
     int async::wait(const span<io_completion>& completions, int timeout) {
@@ -346,11 +406,11 @@ namespace bee::async {
             return count;
         }
 
-        count += drain_kqueue(m_kqfd, completions, timeout, m_pending_ops);
-        return count;
+        return drain(completions, timeout);
     }
 
     void async::stop() {
+        close_events();
         if (m_kqfd >= 0) {
             close(m_kqfd);
             m_kqfd = -1;

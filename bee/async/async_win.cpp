@@ -36,6 +36,16 @@ namespace bee::async {
         return reinterpret_cast<OVERLAPPED*>(ext->overlapped);
     }
 
+    bool async::register_event(uintptr_t&) noexcept {
+        return m_iocp != nullptr;
+    }
+
+    void async::unregister_event(uintptr_t) noexcept {}
+
+    bool async::post_event(uintptr_t key) noexcept {
+        return PostQueuedCompletionStatus(m_iocp, 0, key, nullptr) != FALSE;
+    }
+
     async::async()
         : m_iocp(nullptr)
         , m_connectex(nullptr)
@@ -412,17 +422,7 @@ GUID guid_acceptex = WSAID_ACCEPTEX;
         }
         if (count >= static_cast<int>(completions.size())) return count;
 
-        static_assert(sizeof(OVERLAPPED_ENTRY) > 0);
-        const ULONG max = static_cast<ULONG>(completions.size()) - static_cast<ULONG>(count);
-        dynarray<OVERLAPPED_ENTRY> entries(max);
-        ULONG n = 0;
-        BOOL ok = GetQueuedCompletionStatusEx(static_cast<HANDLE>(m_iocp), entries.data(), max, &n, 0, FALSE);
-        if (ok && n > 0) {
-            for (ULONG i = 0; i < n; ++i) {
-                completions[count++] = make_completion(entries[i]);
-            }
-        }
-        return count;
+        return count + drain({ completions.data() + count, completions.size() - count }, 0);
     }
 
     int async::wait(const span<io_completion>& completions, int timeout) {
@@ -433,22 +433,33 @@ GUID guid_acceptex = WSAID_ACCEPTEX;
             completions[count++] = m_sync_completions.front();
             m_sync_completions.pop_front();
         }
-        if (count > 0) return count;
+        if (count > 0 || completions.size() == 0) return count;
+        return drain(completions, timeout < 0 ? INFINITE : static_cast<DWORD>(timeout));
+    }
 
+    int async::drain(const span<io_completion>& completions, DWORD timeout) {
         const ULONG max = static_cast<ULONG>(completions.size());
         dynarray<OVERLAPPED_ENTRY> entries(max);
-        DWORD ms = (timeout < 0) ? INFINITE : static_cast<DWORD>(timeout);
-        ULONG n  = 0;
-        BOOL ok  = GetQueuedCompletionStatusEx(static_cast<HANDLE>(m_iocp), entries.data(), max, &n, ms, FALSE);
-        if (!ok || n == 0) return 0;
-        for (ULONG i = 0; i < n; ++i) {
-            completions[i] = make_completion(entries[i]);
+        for (;;) {
+            ULONG n = 0;
+            if (!GetQueuedCompletionStatusEx(m_iocp, entries.data(), max, &n, timeout, FALSE)) return 0;
+            int count = 0;
+            for (ULONG i = 0; i < n; ++i) {
+                if (entries[i].lpOverlapped) {
+                    completions[count++] = make_completion(entries[i]);
+                } else if (complete_event(entries[i].lpCompletionKey, completions[count])) {
+                    ++count;
+                }
+            }
+            if (count) return count;
+            // Skip cancelled packets even when the output only has one slot.
+            timeout = 0;
         }
-        return static_cast<int>(n);
     }
 
     void async::stop() {
         if (!m_iocp) return;
+        close_events();
 
         // Drain all completion notifications so every overlapped_ext is freed.
         // After CancelIoEx the cancelled operations will complete with
@@ -460,6 +471,7 @@ GUID guid_acceptex = WSAID_ACCEPTEX;
             BOOL ok     = GetQueuedCompletionStatusEx(static_cast<HANDLE>(m_iocp), entries, kDrainBatch, &count, 0, FALSE);
             if (!ok || count == 0) break;
             for (ULONG i = 0; i < count; ++i) {
+                if (!entries[i].lpOverlapped) continue;
                 std::unique_ptr<async::overlapped_ext> ext(
                     reinterpret_cast<async::overlapped_ext*>(entries[i].lpOverlapped)
                 );
@@ -469,7 +481,7 @@ GUID guid_acceptex = WSAID_ACCEPTEX;
             }
         }
 
-        CloseHandle(static_cast<HANDLE>(m_iocp));
+        CloseHandle(m_iocp);
         m_iocp = nullptr;
     }
 

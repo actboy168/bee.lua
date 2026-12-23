@@ -3,6 +3,7 @@
 #include <bee/net/endpoint.h>
 #include <bee/net/socket.h>
 #include <bee/utility/dynarray.h>
+#include <sys/epoll.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/syscall.h>
@@ -27,6 +28,15 @@
 #ifndef __NR_io_uring_enter
 #    define __NR_io_uring_enter 426
 #endif
+#ifndef __NR_io_uring_register
+#    define __NR_io_uring_register 427
+#endif
+
+enum {
+    BEE__IORING_REGISTER_PROBE         = 8,
+    BEE__IORING_REGISTER_SEND_MSG_RING = 31,
+    BEE__IO_URING_OP_SUPPORTED         = 1u,
+};
 
 // io_uring_setup flags
 enum {
@@ -62,6 +72,7 @@ enum {
     BEE__IORING_OP_RECVMSG  = 10,
     BEE__IORING_OP_POLL_ADD = 6,
     BEE__IORING_OP_TIMEOUT  = 11,  // kernel 5.4+
+    BEE__IORING_OP_MSG_RING = 40,  // kernel 5.18+
 };
 
 struct bee__io_sqring_offsets {
@@ -359,24 +370,122 @@ namespace bee::async {
         return *ring->sqtail - load_acquire(ring->sqhead);
     }
 
+    // ---- Persistent events ----
+
+    bool async_uring::supports_msg_ring(int fd) noexcept {
+        // IORING_REGISTER_PROBE returns a header followed by one entry per op.
+        constexpr unsigned count = BEE__IORING_OP_MSG_RING + 1;
+        struct {
+            uint8_t last_op;
+            uint8_t ops_len;
+            uint16_t reserved;
+            uint32_t reserved2[3];
+            struct {
+                uint8_t op;
+                uint8_t reserved;
+                uint16_t flags;
+                uint32_t reserved2;
+            } ops[count];
+        } probe{};
+        static_assert(sizeof(probe) == 16 + 8 * count);
+        if (syscall(__NR_io_uring_register, fd, BEE__IORING_REGISTER_PROBE, &probe, count) < 0) return false;
+        return probe.ops_len >= count && (probe.ops[BEE__IORING_OP_MSG_RING].flags & BEE__IO_URING_OP_SUPPORTED);
+    }
+
+    // The target SQ belongs to the waiting thread. On kernels before 6.13,
+    // send from a private ring and consume its acknowledgement before reuse.
+    struct msg_sender {
+        io_uring ring{};
+
+        ~msg_sender() { uring_exit(&ring); }
+
+        bool send(const bee__io_uring_sqe& msg) noexcept {
+            if (ring.ringfd < 0 && !uring_init(2, &ring)) return false;
+            auto* sqe = uring_get_sqe(&ring);
+            if (!sqe) return false;
+            *sqe = msg;
+            uring_submit(&ring);
+            const uint32_t head = *ring.cqhead;
+            while (load_acquire(ring.cqtail) == head) {
+                int rc = sys_io_uring_enter(ring.ringfd, uring_pending(&ring), 1, BEE__IORING_ENTER_GETEVENTS, nullptr);
+                if (rc < 0 && errno != EINTR) {
+                    // Do not submit a failed packet to a later user of the same fd.
+                    uring_exit(&ring);
+                    return false;
+                }
+            }
+            const auto result = ring.cqes[head & ring.cqmask].res;
+            store_release(ring.cqhead, head + 1);
+            return result == 0;
+        }
+    };
+
+    bool async_uring::send_msg(int fd, uintptr_t key) noexcept {
+        bee__io_uring_sqe msg{};
+        msg.opcode = BEE__IORING_OP_MSG_RING;
+        msg.fd     = fd;
+        msg.off    = pack_user_data(async_op::event, key);
+        // Linux 6.13+ can post a CQE without allocating a source ring.
+        static thread_local bool try_sync = true;
+        if (try_sync) {
+            int rc;
+            do {
+                rc = static_cast<int>(syscall(__NR_io_uring_register, -1, BEE__IORING_REGISTER_SEND_MSG_RING, &msg, 1));
+            } while (rc < 0 && errno == EINTR);
+            if (rc == 0) return true;
+            if (errno != EINVAL && errno != EBADF && errno != ENOSYS && errno != EOPNOTSUPP && errno != EPERM) return false;
+            try_sync = false;
+        }
+        static thread_local msg_sender sender;
+        return sender.send(msg);
+    }
+
+    // Older rings can poll one epoll descriptor. Its level-triggered eventfds
+    // retain all readiness beyond the current completion span.
+    int async_uring::drain_events(const span<io_completion>& out) noexcept {
+        epoll_event events[64];
+        const int limit = out.size() < 64 ? static_cast<int>(out.size()) : 64;
+        const int n = epoll_wait(m_epfd, events, limit, 0);
+        int count = 0;
+        for (int i = 0; i < n; ++i) {
+            if (consume_event(~events[i].data.fd, out[count])) ++count;
+        }
+        return count;
+    }
+
     // ---- CQE harvesting ----
 
     int async_uring::harvest_cqes(const span<io_completion>& completions) noexcept {
         io_uring* ring = m_ring;
-        uint32_t head  = *ring->cqhead;
+        const uint32_t start = *ring->cqhead;
+        uint32_t head  = start;
         uint32_t tail  = load_acquire(ring->cqtail);
         uint32_t mask  = ring->cqmask;
         uint32_t count = 0;
 
         while (head != tail && count < static_cast<uint32_t>(completions.size())) {
             const bee__io_uring_cqe& cqe = ring->cqes[head & mask];
+            const auto op = unpack_op(cqe.user_data);
+            if (op == async_op::event) {
+                const auto key = static_cast<uintptr_t>(unpack_id(cqe.user_data));
+                if (key != 0) {
+                    if (complete_event(key, completions[count])) ++count;
+                } else {
+                    m_event_armed = false;
+                    if (cqe.res > 0) {
+                        count += drain_events({ completions.data() + count, completions.size() - count });
+                    }
+                }
+                head++;
+                continue;
+            }
             // Skip internal timeout CQEs — they are never surfaced to the caller.
-            if (unpack_op(cqe.user_data) == async_op::timeout) {
+            if (op == async_op::timeout) {
                 head++;
                 continue;
             }
             io_completion& c            = completions[count++];
-            c.op                        = unpack_op(cqe.user_data);
+            c.op                        = op;
             c.request_id                = unpack_id(cqe.user_data);
             // Free the I/O context (msghdr + iobuf array) once the CQE arrives.
             if (c.op == async_op::write || c.op == async_op::read) {
@@ -408,7 +517,8 @@ namespace bee::async {
             head++;
         }
 
-        if (count > 0)
+        // A batch can consist entirely of internal completions.
+        if (head != start)
             store_release(ring->cqhead, head);
 
         // If the CQ overflowed, poke the kernel to flush the overflow list.
@@ -427,7 +537,9 @@ namespace bee::async {
 
     async_uring::async_uring()
         : m_ring(new io_uring {}) {
-        if (!uring_init(kEntries, m_ring)) {
+        if (uring_init(kEntries, m_ring)) {
+            m_ringfd = m_ring->ringfd;
+        } else {
             delete m_ring;
             m_ring = nullptr;
         }
@@ -526,16 +638,19 @@ namespace bee::async {
         return true;  // SQE queued; will be submitted on next poll/wait
     }
 
-    bool async_uring::submit_poll(net::fd_t fd, uint64_t request_id) {
-        if (!m_ring) return false;
-        bee__io_uring_sqe* sqe = uring_get_sqe(m_ring);
+    static bool queue_poll(io_uring* ring, net::fd_t fd, uint64_t data) {
+        bee__io_uring_sqe* sqe = uring_get_sqe(ring);
         if (!sqe) return false;
         sqe->opcode    = BEE__IORING_OP_POLL_ADD;
         sqe->fd        = fd;
         sqe->rw_flags  = POLLIN;  // 监听可读事件
-        sqe->user_data = pack_user_data(async_op::fd_poll, request_id);
-        uring_submit(m_ring);
+        sqe->user_data = data;
+        uring_submit(ring);
         return true;
+    }
+
+    bool async_uring::submit_poll(net::fd_t fd, uint64_t request_id) {
+        return m_ring && queue_poll(m_ring, fd, pack_user_data(async_op::fd_poll, request_id));
     }
 
     int async_uring::poll(const span<io_completion>& completions) {
@@ -545,6 +660,11 @@ namespace bee::async {
 
     int async_uring::wait(const span<io_completion>& completions, int timeout) {
         if (!m_ring) return 0;
+        if (!m_event_armed && m_epfd >= 0) {
+            m_event_armed = queue_poll(m_ring, m_epfd, pack_user_data(async_op::event, 0));
+            // Flush a full SQ without blocking on an unarmed event.
+            if (!m_event_armed) timeout = 0;
+        }
         // Submit any pending SQEs and wait for at least one CQE in a single syscall.
         uint32_t pending = uring_pending(m_ring);
 
@@ -581,9 +701,9 @@ namespace bee::async {
             if (!m_ring->ext_arg_supported) {
                 // Fallback for kernel 5.4-5.10: submit a TIMEOUT SQE alongside any
                 // pending SQEs, then block until either an IO CQE or the timeout fires.
+                bee__kernel_timespec ts;
                 bee__io_uring_sqe* sqe = uring_get_sqe(m_ring);
                 if (sqe) {
-                    bee__kernel_timespec ts;
                     ts.tv_sec  = timeout / 1000;
                     ts.tv_nsec = static_cast<int64_t>(timeout % 1000) * 1000000L;
                     memset(sqe, 0, sizeof(*sqe));
@@ -593,6 +713,10 @@ namespace bee::async {
                     sqe->user_data = pack_user_data(async_op::timeout, 0);
                     uring_submit(m_ring);
                     pending = uring_pending(m_ring);
+                } else {
+                    // The event poll may have taken the last SQE. Flush without
+                    // sleeping indefinitely when we cannot arm the timeout.
+                    return wait(completions, 0);
                 }
                 int ret;
                 do {
@@ -611,7 +735,13 @@ namespace bee::async {
     }
 
     void async_uring::stop() {
+        close_events();
+        if (m_epfd >= 0) {
+            ::close(m_epfd);
+            m_epfd = -1;
+        }
         if (m_ring) {
+            m_ringfd = -1;
             uring_exit(m_ring);
             delete m_ring;
             m_ring = nullptr;

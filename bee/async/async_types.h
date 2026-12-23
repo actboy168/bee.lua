@@ -20,7 +20,15 @@ namespace bee::async {
         file_read,
         file_write,
         fd_poll,
+        event,    // persistent event notification
         timeout,  // internal: IORING_OP_TIMEOUT fallback, never surfaced to caller
+    };
+
+    class event;
+
+    struct event_registration {
+        event* source;
+        uint64_t request_id;
     };
 
     struct io_completion {
