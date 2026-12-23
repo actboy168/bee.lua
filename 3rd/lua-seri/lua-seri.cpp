@@ -913,10 +913,7 @@ luaseri_remove(lua_State *L) {
 	if (lua_isnoneornil(L, 1))
 		return 0;
 	luaL_checktype(L, 1, LUA_TLIGHTUSERDATA);
-	void * data = lua_touserdata(L, 1);
-	size_t sz = luaL_checkinteger(L, 2);
-	(void)sz;
-	free(data);
+	free(lua_touserdata(L, 1));
 	return 0;
 }
 
