@@ -101,14 +101,60 @@ namespace {
         CHECK(tracked::live == 2);
         delete[] released;
     }
+
+    void fixed_size() {
+        using array = bee::dynarray<entry, 3>;
+        static_assert(sizeof(array) == sizeof(entry*));
+        static_assert(!std::is_constructible_v<array, size_t>);
+        static_assert(!std::is_constructible_v<array, const entry*, size_t>);
+        static_assert(!std::is_constructible_v<array, const std::vector<entry>&>);
+        static_assert(!std::is_copy_constructible_v<array>);
+        static_assert(std::is_nothrow_move_constructible_v<array>);
+        static_assert(std::is_nothrow_move_assignable_v<array>);
+
+        array a;
+        CHECK(a.size() == 3 && a.end() - a.begin() == 3);
+        for (const auto& e : a) {
+            CHECK(e.id == 0 && e.ptr == nullptr);
+        }
+        a[2].id = 42;
+        array b(std::move(a));
+        CHECK(a.empty() && a.begin() == a.end());
+        CHECK(b.size() == 3 && b.rbegin()->id == 42);
+        auto* data = b.release();
+        CHECK(b.empty() && b.data() == nullptr && b.rbegin() == b.rend());
+        delete[] data;
+
+        const bee::dynarray<entry, 0> empty;
+        CHECK(empty.empty() && empty.begin() == empty.end());
+    }
+
+    void fixed_lifetime() {
+        using array = bee::dynarray<tracked, 3>;
+        static_assert(sizeof(array) == sizeof(tracked*));
+        array a;
+        auto* data = a.data();
+        array b(std::move(a));
+        CHECK(a.empty() && b.data() == data && tracked::live == 3);
+        a = std::move(b);
+        CHECK(b.empty() && a.data() == data && a[2].id == 3);
+    }
 }
 
 int main() {
     trivial();
     lifetime();
+    fixed_size();
+    fixed_lifetime();
     CHECK(tracked::live == 0);
     try {
         bee::dynarray<tracked> a(4);
+        CHECK(false);
+    } catch (int n) {
+        CHECK(n == 3 && tracked::live == 0);
+    }
+    try {
+        bee::dynarray<tracked, 4> a;
         CHECK(false);
     } catch (int n) {
         CHECK(n == 3 && tracked::live == 0);
