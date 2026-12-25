@@ -4,6 +4,7 @@
 //  clang-format on
 #    include <bee/net/uds_win.h>
 #    include <bee/win/wtf8.h>
+#    include <cwchar>
 #    include <mstcpip.h>
 #    include <mswsock.h>
 #else
@@ -490,20 +491,34 @@ namespace bee::net::socket {
     }
 
 #if defined(_WIN32)
-    static bool unnamed_unix_bind(fd_t s) noexcept {
+    struct unix_pair_path {
+        wchar_t name[MAX_PATH];
+        bool bound = false;
+
+        ~unix_pair_path() noexcept {
+            if (bound) {
+                const auto saved = ::WSAGetLastError();
+                ::DeleteFileW(name);
+                ::WSASetLastError(saved);
+            }
+        }
+    };
+
+    static bool unnamed_unix_bind(fd_t s, unix_pair_path& path) noexcept {
         wchar_t buf[MAX_PATH];
         const wchar_t* tmpdir = buf;
         int bind_try          = 0;
         for (;;) {
             switch (bind_try++) {
-            case 0:
-                GetTempPathW(MAX_PATH, buf);
-                tmpdir = buf;
+            case 0: {
+                const DWORD n = GetTempPathW(MAX_PATH, buf);
+                tmpdir        = n > 0 && n < MAX_PATH ? buf : nullptr;
                 break;
+            }
             case 1: {
                 constexpr size_t sz = std::size(L"\\Temp\\");
                 UINT n              = GetWindowsDirectoryW(buf, MAX_PATH);
-                if (n + sz >= MAX_PATH) {
+                if (n == 0 || n + sz >= MAX_PATH) {
                     tmpdir = nullptr;
                     break;
                 }
@@ -517,7 +532,7 @@ namespace bee::net::socket {
                 tmpdir = L"C:\\Temp\\";
                 break;
             case 3:
-                tmpdir = L".";
+                tmpdir = L".\\";
                 break;
             case 4:
                 ::WSASetLastError(WSAEFAULT);
@@ -528,17 +543,27 @@ namespace bee::net::socket {
             if (!tmpdir) {
                 continue;
             }
-            wchar_t tmpname[MAX_PATH];
-            if (0 == GetTempFileNameW(tmpdir, L"bee", 1, tmpname)) {
+            const int len = std::swprintf(path.name, MAX_PATH, L"%lsbee-%08lx.tmp", tmpdir, ::GetCurrentThreadId());
+            if (len <= 0 || len >= MAX_PATH) {
                 continue;
             }
             endpoint ep;
-            if (endpoint::ctor_unix(ep, wtf8::w2u(tmpname).c_str()) && socket::bind(s, ep)) {
+            if (endpoint::ctor_unix(ep, wtf8::w2u(path.name)) && ::bind(s, ep.addr(), ep.addrlen()) == 0) {
+                path.bound = true;
                 return true;
             }
         }
         ::WSASetLastError(WSAEFAULT);
         return false;
+    }
+
+    static bool wait_pair(fd_set* readfds, fd_set* writefds, fd_set* exceptfds) noexcept {
+        timeval timeout { 5, 0 };
+        const int rc = ::select(0, readfds, writefds, exceptfds, &timeout);
+        if (rc == 0) {
+            ::WSASetLastError(WSAETIMEDOUT);
+        }
+        return rc > 0;
     }
 #endif
 
@@ -549,8 +574,9 @@ namespace bee::net::socket {
         if (sfd == retired_fd) {
             return false;
         }
+        unix_pair_path path;
         if (proto == protocol::unix) {
-            if (!unnamed_unix_bind(sfd)) {
+            if (!unnamed_unix_bind(sfd, path)) {
                 internal_close(sfd);
                 return false;
             }
@@ -585,10 +611,10 @@ namespace bee::net::socket {
             FD_SET(sfd, &readfds);
             FD_SET(cfd, &writefds);
             FD_SET(cfd, &exceptfds);
-            if (::select(0, &readfds, 0, 0, 0) <= 0) {
+            if (!wait_pair(&readfds, nullptr, nullptr)) {
                 break;
             }
-            if (::select(0, 0, &writefds, &exceptfds, 0) <= 0) {
+            if (!wait_pair(nullptr, &writefds, &exceptfds)) {
                 break;
             }
             int err = 0;
