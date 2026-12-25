@@ -1,0 +1,896 @@
+local native <const> = ...
+
+local SERVICE_ROOT <const> = 1
+
+local MESSAGE_REQUEST <const> = 1
+local MESSAGE_RESPONSE <const> = 2
+local MESSAGE_ERROR <const> = 3
+
+local RECEIPT_BUSY <const> = 2
+
+local SESSION_SEND_MESSAGE <const> = 0
+
+local task <const> = {
+	id = native.id,
+	worker_count = native.worker_count,
+	rawlog = native.rawlog,
+	service_exists = native.service_exists,
+	now = native.now,
+	set_event = native.set_event,
+}
+
+function task.log(...)
+	if select("#", ...) == 1 then
+		native.rawlog(tostring((...)) .. "\n")
+		return
+	end
+	local t <const> = table.pack(...)
+	for i = 1, t.n do
+		t[i] = tostring(t[i])
+	end
+	native.rawlog(table.concat(t, "\t", 1, t.n) .. "\n")
+end
+
+print = task.log
+
+local coroutine_create <const> = coroutine.create
+local coroutine_resume <const> = coroutine.resume
+local coroutine_close <const> = coroutine.close
+local coroutine_running <const> = coroutine.running
+
+-- The dispatcher yields the VM. Handlers yield only their own coroutine.
+local yield_service <const> = coroutine.yield
+local yield_session <const> = coroutine.yield
+
+_G.coroutine = nil
+
+-- Let the runtime finish shutdown and flush logs before process exit.
+os.exit = function(...)
+	error("os.exit is forbidden inside bee.task services; raise a Lua error instead", 2)
+end
+
+local running_thread
+
+-- Error reporting
+
+local error_mt <const> = {}
+
+function error_mt:__tostring()
+	return table.concat(self, "\n")
+end
+
+local capture_error
+do
+	local self_source <const> = debug.getinfo(1, "S").source
+
+	local function find_name(t, f, depth)
+		if depth == 0 or type(t) ~= "table" then
+			return
+		end
+		for key, value in pairs(t) do
+			if type(key) == "string" and not (depth == 2 and key == "_G") then
+				if value == f then
+					return key
+				end
+				local name <const> = find_name(value, f, depth - 1)
+				if name then
+					return key .. "." .. name
+				end
+			end
+		end
+	end
+
+	local function function_name(info)
+		local name <const> = find_name(_G, info.func, 2)
+		if name then
+			return ("function '%s'"):format(name)
+		elseif info.namewhat ~= "" then
+			return ("%s '%s'"):format(info.namewhat, info.name)
+		elseif info.what == "main" then
+			return "main chunk"
+		elseif info.what ~= "C" then
+			return ("function <%s:%d>"):format(info.short_src, info.linedefined)
+		end
+		return "?"
+	end
+
+	local function format_traceback(co, level)
+		local lines <const> = {}
+		local depth = level or 0
+		while true do
+			local info <const> = debug.getinfo(co, depth, "Slntf")
+			if not info then
+				break
+			end
+			-- Keep the first frame even when the error originates in service.lua.
+			if #lines == 0 or info.source ~= self_source then
+				local line <const> = info.currentline > 0 and info.currentline .. ":" or ""
+				lines[#lines + 1] = ("\t%s:%s in %s"):format(info.short_src, line, function_name(info))
+				if info.istailcall then
+					lines[#lines + 1] = "\t(...tail calls...)"
+				end
+			end
+			depth = depth + 1
+		end
+		return table.concat(lines, "\n")
+	end
+
+	-- Lua may have prefixed the error with the location of a caller.
+	local function error_location(co, message, level)
+		local first <const>, last <const> = message:find(":[-%d]+: ")
+		if not first then
+			return message, level
+		end
+		local source <const> = "@" .. message:sub(1, first - 1)
+		local line <const> = tonumber(message:sub(first + 1, last - 2))
+		local text <const> = message:sub(last + 1)
+		local depth = level or 0
+		while true do
+			local info <const> = debug.getinfo(co, depth, "Sl")
+			if not info then
+				return text, level
+			end
+			if info.what ~= "C" and info.source == source and info.currentline == line then
+				return text, depth
+			end
+			depth = depth + 1
+		end
+	end
+
+	-- A forwarded error already contains the stack from the callee.
+	function capture_error(co, err, level)
+		co = co or coroutine_running()
+		if type(err) ~= "table" then
+			local message
+			message, level = error_location(co, tostring(err), level)
+			err = { message, "stack traceback:", level = level }
+		end
+		err[#err + 1] = ("\t( service:%d )"):format(native.id)
+		err[#err + 1] = format_traceback(co, level or err.level)
+		return setmetatable(err, error_mt)
+	end
+end
+
+local function error_handler(err)
+	return capture_error(running_thread, err, 4)
+end
+
+local function rethrow_error(level, err)
+	if type(err) ~= "table" then
+		error(err, level + 1)
+	end
+	err.level = level + 1
+	error(setmetatable(err, error_mt))
+end
+
+-- Incoming requests keep their reply address and session across yields.
+
+local request_from <const> = {}
+local request_session <const> = {}
+local outgoing = false
+
+-- Submit at most one message per worker turn. A call waits for a reply.
+-- An automatic response completes its handler before the service yields.
+local function post_message(...)
+	native.post_message(...)
+	outgoing = true
+end
+
+function task.current_session()
+	return {
+		from = request_from[running_thread],
+		session = request_session[running_thread],
+	}
+end
+
+local function send_response(...)
+	local session <const> = request_session[running_thread]
+	if session and session ~= SESSION_SEND_MESSAGE then
+		local from <const> = request_from[running_thread]
+		post_message(from, session, MESSAGE_RESPONSE, ...)
+	end
+end
+
+local function log_quit()
+	task.log(string.format("Service %s(%d) is quit.", task.name, native.id))
+end
+
+-- The caller has already captured the stack. Only an RPC has a reply slot.
+local function session_error(co, err)
+	local session <const> = request_session[co]
+	if not session or session == SESSION_SEND_MESSAGE then
+		task.log(err)
+		return
+	end
+	local from <const> = request_from[co]
+	if from == 0 then
+		-- The host stops the scheduler as soon as it receives the error.
+		task.log("Root fatal: " .. tostring(err))
+		log_quit()
+	end
+	post_message(from, session, MESSAGE_ERROR, err)
+end
+
+-- Coroutine scheduling
+
+-- A coroutine yielding true continues first on the next worker turn.
+-- That turn can still receive one message.
+local resumed = false
+
+local function resume_thread(co, ...)
+	running_thread = co
+	local ok, result = coroutine_resume(co, ...)
+	while ok and result do
+		yield_service()
+		resumed = true
+		ok, result = coroutine_resume(co)
+	end
+	running_thread = nil
+	if ok then
+		return
+	end
+	session_error(co, capture_error(co, result))
+	request_from[co] = nil
+	request_session[co] = nil
+	coroutine_close(co)
+end
+
+local coroutine_pool <const> = setmetatable({}, { __mode = "kv" })
+
+-- Tail-call the handler so a suspended task can release its arguments.
+local function invoke(f, ...)
+	return f(...)
+end
+
+-- Receive the handler and its arguments in a single resume.
+local function coroutine_loop()
+	while true do
+		invoke(yield_session())
+		request_from[running_thread] = nil
+		request_session[running_thread] = nil
+		coroutine_pool[#coroutine_pool + 1] = running_thread
+	end
+end
+
+local function new_thread()
+	local i <const> = #coroutine_pool
+	local co = coroutine_pool[i]
+	if co then
+		coroutine_pool[i] = nil
+	else
+		co = coroutine_create(coroutine_loop)
+		assert(coroutine_resume(co))
+	end
+	return co
+end
+
+local function new_request_thread(from, session)
+	local co <const> = new_thread()
+	request_from[co] = from
+	request_session[co] = session
+	return co
+end
+
+-- Local ready queue
+
+-- Reuse the buffer between bursts, but let GC reclaim it when idle.
+local ready_cache <const> = setmetatable({}, { __mode = "v" })
+local ready
+local ready_head, ready_tail = 1, 1
+
+-- Each record holds a target, a count and two inline arguments.
+-- Longer lists use an array in the first argument slot.
+local function enqueue(target, ...)
+	if not ready then
+		ready = ready_cache[1] or {}
+		ready_cache[1] = ready
+	end
+	local i <const> = ready_tail
+	local n <const> = select("#", ...)
+	ready[i], ready[i + 1] = target, n
+	if n <= 2 then
+		ready[i + 2], ready[i + 3] = ...
+	else
+		ready[i + 2] = { ... }
+	end
+	ready_tail = i + 4
+end
+
+local function ready_args()
+	local i <const> = ready_head
+	local n <const> = ready[i + 1]
+	if n == 2 then
+		return ready[i + 2], ready[i + 3]
+	elseif n == 1 then
+		return ready[i + 2]
+	elseif n > 2 then
+		return table.unpack(ready[i + 2], 1, n)
+	end
+end
+
+-- Release the record before its task can yield or enqueue more work.
+local function dequeue(...)
+	local i <const> = ready_head
+	ready[i], ready[i + 1], ready[i + 2], ready[i + 3] = nil, nil, nil, nil
+	ready_head = i + 4
+	if ready_head == ready_tail then
+		ready = nil
+		ready_head, ready_tail = 1, 1
+	end
+	return ...
+end
+
+-- A broadcast stays at the head. Check outgoing after every waiter.
+local function resume_waiter(waiters, ...)
+	local i <const> = (waiters.index or 0) + 1
+	if waiters[i + 1] then
+		waiters.index = i
+		return resume_thread(waiters[i], ...)
+	end
+	return resume_thread(waiters[i], dequeue(...))
+end
+
+-- A public handle identifies exactly one task. Receive the arguments at
+-- dispatch so a suspended function can release them, and discard its results.
+local function fork_entry(func)
+	func(yield_session())
+end
+
+function task.fork(func, ...)
+	local co <const> = coroutine_create(fork_entry)
+	assert(coroutine_resume(co, func))
+	enqueue(co, ...)
+	return co
+end
+
+-- A token holds one coroutine until a second waiter needs a list.
+local token_waiters <const> = {}
+
+local function wait_interrupt(errobj)
+	-- A broadcast shares its arguments. Each waiter extends its own stack.
+	local err <const> = {}
+	for k, v in pairs(errobj) do
+		err[k] = v
+	end
+	rethrow_error(3, err)
+end
+
+local function wait_response(kind, ...)
+	if kind == MESSAGE_RESPONSE then
+		return ...
+	end
+	wait_interrupt(...)
+end
+
+function task.wait(token)
+	if token == nil then
+		token = running_thread
+	end
+	local waiters <const> = token_waiters[token]
+	if not waiters then
+		token_waiters[token] = running_thread
+	elseif type(waiters) == "thread" then
+		token_waiters[token] = { waiters, running_thread }
+	else
+		waiters[#waiters + 1] = running_thread
+	end
+	return wait_response(yield_session())
+end
+
+function task.wakeup(token, ...)
+	local waiters <const> = token_waiters[token]
+	if waiters then
+		enqueue(waiters, MESSAGE_RESPONSE, ...)
+		token_waiters[token] = nil
+		return true
+	end
+end
+
+function task.interrupt(token, errobj)
+	local waiters <const> = token_waiters[token]
+	if waiters then
+		local err <const> = capture_error(running_thread, errobj, 4)
+		enqueue(waiters, MESSAGE_ERROR, err)
+		token_waiters[token] = nil
+		return true
+	end
+end
+
+-- RPC sessions and timers
+
+-- A session routes a reply to a coroutine, a timeout callback or an async group.
+local session_waiters <const> = {}
+local session_id = 0
+
+-- Packing arguments can reenter Lua through __pairs and start a timer.
+-- Claim the ID first, and register the waiter only after submission succeeds.
+local function next_session()
+	repeat
+		session_id = session_id == 0xffffffff and 1 or session_id + 1
+	until not session_waiters[session_id]
+	return session_id
+end
+
+local function wait_reply(address, session)
+	session_waiters[session] = running_thread
+	local kind <const>, receipt <const>, msg <const> = yield_session()
+	if kind == MESSAGE_RESPONSE then
+		return native.unpack_payload(msg)
+	elseif kind == MESSAGE_ERROR then
+		rethrow_error(2, native.unpack_payload(msg))
+	else
+		-- A rejected request never acquired a reply slot.
+		error(string.format("{service:%d} is %s", address, receipt == RECEIPT_BUSY and "busy" or "dead"))
+	end
+end
+
+function task.call(address, ...)
+	local session <const> = next_session()
+	post_message(address, session, MESSAGE_REQUEST, ...)
+	return wait_reply(address, session)
+end
+
+function task.send(address, ...)
+	native.send_message(address, SESSION_SEND_MESSAGE, MESSAGE_REQUEST, ...)
+end
+
+function task.sleep(ti)
+	local session <const> = next_session()
+	local immediate <const> = ti == 0
+	native.timer_add(session, ti, immediate)
+	session_waiters[session] = running_thread
+	if immediate then
+		outgoing = true
+	end
+	yield_session()
+end
+
+function task.timeout(ti, func)
+	if type(func) ~= "function" then
+		error("task.timeout expects a function", 2)
+	end
+	local session <const> = next_session()
+	native.timer_add(session, ti)
+	session_waiters[session] = func
+end
+
+function task.traceback()
+	local lines <const> = {}
+	for session, waiter in pairs(session_waiters) do
+		lines[#lines + 1] = "Session : " .. tostring(session)
+		local kind <const> = type(waiter)
+		if kind == "thread" then
+			lines[#lines + 1] = debug.traceback(waiter)
+		else
+			lines[#lines + 1] = kind == "function" and "pending timeout" or "pending async call"
+		end
+	end
+	return table.concat(lines, "\n")
+end
+
+-- Async groups share one completion count and retain the first error.
+
+local async <const> = {}
+local async_reply, run_jobs
+do
+	async.__index = async
+	local runner_group <const> = {}
+
+	local function finish(obj)
+		obj._pending = obj._pending - 1
+		if obj._pending == 0 and type(obj._waiter) == "thread" then
+			enqueue(obj._waiter)
+			obj._waiter = true  -- Already queued, still the only waiter.
+		end
+	end
+
+	function async_reply(obj, kind, msg)
+		if kind == MESSAGE_ERROR and obj._err == nil then
+			obj._err = native.unpack_payload(msg)
+		else
+			native.discard_payload(msg)
+		end
+		finish(obj)
+	end
+
+	local function take_job(func, ...)
+		return dequeue(func, error_handler, ...)
+	end
+
+	-- Adjacent group jobs can share a runner, even across groups. If one
+	-- suspends, the next job is still queued for another coroutine.
+	function run_jobs()
+		repeat
+			local obj <const> = ready[ready_head]
+			runner_group[running_thread] = obj
+			local ok <const>, err <const> = xpcall(take_job(ready_args()))
+			if not ok and obj._err == nil then
+				obj._err = err
+			end
+			finish(obj)
+			local next_target <const> = ready and ready[ready_head]
+		until next_target ~= obj and getmetatable(next_target) ~= async
+		runner_group[running_thread] = nil
+	end
+
+	function async:call(address, ...)
+		local session <const> = next_session()
+		native.send_message(address, session, MESSAGE_REQUEST, ...)
+		self._pending = self._pending + 1
+		session_waiters[session] = self
+	end
+
+	function async:fork(func, ...)
+		self._pending = self._pending + 1
+		enqueue(self, func, ...)
+	end
+
+	function async:wait()
+		-- A local job or an RPC to this service can be part of its own wait.
+		local co <const> = running_thread
+		if runner_group[co] == self or (request_from[co] == native.id and session_waiters[request_session[co]] == self) then
+			error("cannot wait for own group", 2)
+		end
+		-- Keep ownership while queued. Work added before the waiter resumes
+		-- must not queue it twice or let another coroutine take its error.
+		assert(not self._waiter, "async batch already has a waiter")
+		while self._pending > 0 do
+			self._waiter = running_thread
+			yield_session()
+			self._waiter = nil
+		end
+		local err <const> = self._err
+		if err ~= nil then
+			self._err = nil
+			rethrow_error(2, err)
+		end
+	end
+
+	function task.async()
+		return setmetatable({ _pending = 0 }, async)
+	end
+end
+
+-- Service creation and lookup
+
+-- Children inherit their creator's search paths and initializer at spawn.
+local service_path, init_source
+local searchpath <const> = package.searchpath
+
+function task.addlualib(path)
+	package.path = package.path .. ";" .. path .. "/?.lua"
+end
+
+function task.addservice(path)
+	service_path = service_path .. ";" .. path .. "/?.lua"
+end
+
+-- Ordinary bootstrap entries run in the foreground. Other children inherit.
+local function spawn(entry, name, ...)
+	assert(type(name) == "string", "Missing service name")
+	local path <const>, err <const> = searchpath(name, service_path)
+	if not path then
+		error("service not found: " .. name .. "\n" .. err)
+	end
+	local session <const> = next_session()
+	local address <const> = native.start_service(session, {
+		name = name,
+		initfunc = init_source,
+		service_path = service_path,
+		path = path,
+		args = table.pack(...),
+		lua_path = package.path,
+	}, entry)
+	outgoing = true
+	wait_reply(address, session)
+	return address
+end
+
+function task.spawn(name, ...)
+	return spawn(false, name, ...)
+end
+
+function task.queryservice(name)
+	return task.call(SERVICE_ROOT, "queryservice", name)
+end
+
+function task.uniqueservice(name, ...)
+	return task.call(SERVICE_ROOT, "uniqueservice", name, ...)
+end
+
+-- Module loading can yield. Concurrent callers wait for the first loader.
+
+local yieldable_require
+do
+	local original_require <const> = _G.require
+	local loaded <const> = package.loaded
+	local loading <const> = {}
+
+	local function find_loader(name)
+		local msg = ""
+		local searchers <const> = package.searchers
+		assert(type(searchers) == "table", "'package.searchers' must be a table")
+		for _, searcher in ipairs(searchers) do
+			local f <const>, extra <const> = searcher(name)
+			if type(f) == "function" then
+				return f, extra
+			elseif type(f) == "string" then
+				msg = msg .. "\n\t" .. f
+			end
+		end
+		error(("module '%s' not found:%s"):format(name, msg), 3)
+	end
+
+	local function finish_loading(entry)
+		loading[entry.name] = nil
+		task.wakeup(entry, entry.result)
+	end
+
+	local loading_mt <const> = { __close = finish_loading }
+
+	local function start_loading(name, co)
+		local entry = loading[name]
+		if entry then
+			if entry.co == co then
+				error("circular dependency", 2)
+			end
+			return nil, task.wait(entry)
+		end
+		entry = setmetatable({ co = co, name = name }, loading_mt)
+		loading[name] = entry
+		return entry
+	end
+
+	function yieldable_require(name)
+		if type(name) == "number" then
+			name = tostring(name)
+		elseif type(name) ~= "string" then
+			return original_require(name)
+		end
+		local cached <const> = loaded[name]
+		if cached then
+			return cached
+		end
+		local co <const>, main <const> = coroutine_running()
+		if main then
+			return original_require(name)
+		end
+		local entry <close>, shared <const> = start_loading(name, co)
+		if not entry then
+			-- A later require may already be reloading a false result.
+			if shared == nil then
+				error(("require %q failed"):format(name), 2)
+			end
+			return shared
+		end
+		local initfunc <const>, extra <const> = find_loader(name)
+		local result <const> = initfunc(name, extra)
+		if result ~= nil then
+			loaded[name] = result
+		elseif loaded[name] == nil then
+			loaded[name] = true
+		end
+		entry.result = loaded[name]
+		return entry.result, extra
+	end
+end
+
+-- Service lifecycle
+
+local quitting = false
+
+function task.quit()
+	-- The scheduler fails all unanswered calls when the service retires.
+	enqueue(nil, function()
+		quitting = true
+	end)
+end
+
+local handlers
+
+function task.dispatch(methods)
+	if methods then
+		handlers = handlers or {}
+		for name, handler in pairs(methods) do
+			if type(handler) == "function" then
+				assert(handlers[name] == nil)
+				handlers[name] = handler
+			end
+		end
+	end
+	return handlers
+end
+
+local idle_handler
+
+function task.idle_handler(f)
+	idle_handler = f
+end
+
+-- Built-in root service
+
+-- Startup lists accept both ordinary arrays and table.pack results.
+local function unpack_args(args)
+	if args then
+		return table.unpack(args, 1, args.n or #args)
+	end
+end
+
+local function init_root(config)
+	task.name = "root"
+	package.path = config.lua_path or package.path
+	local names <const> = {}
+
+	local function start_unique(name, key, ...)
+		local ok <const>, address <const> = pcall(task.spawn, name, ...)
+		if not ok or not task.service_exists(address) then
+			names[name] = nil
+			local err <const> = ok and ("Service %s(%d) exited before registration."):format(name, address) or address
+			task.interrupt(key, err)
+			return
+		end
+		names[name] = address
+		task.wakeup(key, address)
+	end
+
+	local function unique(name, create, ...)
+		assert(type(name) == "string", "Missing service name")
+		local entry = names[name]
+		if type(entry) == "number" then
+			if task.service_exists(entry) then
+				return entry
+			end
+			entry = nil
+		end
+		if not entry then
+			entry = {}
+			names[name] = entry
+		end
+		if create and not entry.starting then
+			entry.starting = true
+			enqueue(nil, start_unique, name, entry, ...)
+		end
+		return task.wait(entry)
+	end
+
+	task.dispatch {
+		uniqueservice = function(name, ...)
+			return unique(name, true, ...)
+		end,
+		queryservice = function(name)
+			return unique(name, false)
+		end,
+	}
+
+	for _, item in ipairs(config.bootstrap) do
+		if item.unique then
+			unique(item.name, true, unpack_args(item.args))
+		else
+			spawn(true, item.name, unpack_args(item.args))
+		end
+	end
+end
+
+-- Service initialization
+
+local function init(msg)
+	local config <const> = native.unpack_payload(msg)
+	service_path, init_source = config.service_path or "service/?.lua", config.initfunc
+	_G.require = yieldable_require
+	if native.id == SERVICE_ROOT then
+		return init_root(config)
+	end
+	task.name = config.name
+	local entry
+	if init_source == nil then
+		package.path = config.lua_path
+		entry = assert(loadfile(config.path))
+	else
+		local initfunc <const> = assert(load(init_source))
+		entry = assert(initfunc(config.path, config.lua_path))
+	end
+	if not task.dispatch(entry(unpack_args(config.args))) then
+		task.quit()
+	end
+end
+
+local function start(msg)
+	local ok <const>, err <const> = xpcall(init, error_handler, msg)
+	if ok then
+		send_response()
+	else
+		task.quit()
+		session_error(running_thread, err)
+	end
+end
+
+-- Message dispatch
+
+local function request(command, ...)
+	local handler <const> = handlers[command]
+	if not handler then
+		error("Unknown request message : " .. tostring(command))
+	end
+	-- Leave the automatic reply to handle_request. The handler can drop
+	-- its decoded arguments even if it blocks before returning.
+	return handler(...)
+end
+
+local function handle_request(msg)
+	send_response(request(native.unpack_payload(msg)))
+end
+
+local function schedule_message()
+	local from <const>, session <const>, kind <const>, msg <const> = native.recv_message()
+	if resumed then
+		-- Publish any new timers before entering a blocking I/O poll.
+		resumed = false
+	elseif not from and idle_handler then
+		return resume_thread(new_request_thread(0, 0), idle_handler, 0, 0)
+	end
+	if kind == MESSAGE_REQUEST then
+		resume_thread(new_request_thread(from, session), handle_request, msg)
+		return
+	elseif not from then
+		return
+	end
+
+	local waiter <const> = session_waiters[session]
+	if not waiter then
+		task.log("Unknown response session : ", session, "from", from, "type", kind, native.unpack_payload(msg))
+		return
+	end
+	session_waiters[session] = nil
+	local target <const> = type(waiter)
+	if target == "thread" then
+		resume_thread(waiter, kind, session, msg)
+	elseif target == "function" then
+		resume_thread(new_thread(), waiter)
+	else
+		async_reply(waiter, kind, msg)
+	end
+end
+
+local function run()
+	while true do
+		if outgoing then
+			-- Submit the message or sleep(0) reply before running more local work.
+			outgoing = false
+			resumed = true
+			local session <const>, receipt <const> = yield_service(ready ~= nil or quitting or idle_handler ~= nil)
+			if session then
+				local co <const> = session_waiters[session]
+				session_waiters[session] = nil
+				resume_thread(co, nil, receipt)
+			end
+		elseif ready then
+			local target <const> = ready[ready_head]
+			if type(target) ~= "table" then
+				resume_thread(target or new_thread(), dequeue(ready_args()))
+			elseif getmetatable(target) == async then
+				resume_thread(new_thread(), run_jobs)
+			else
+				resume_waiter(target, ready_args())
+			end
+		elseif quitting then
+			break
+		else
+			if not resumed then
+				yield_service(idle_handler ~= nil)
+			end
+			schedule_message()
+		end
+	end
+	log_quit()
+end
+
+-- The first request initializes the service and may itself yield.
+package.loaded["bee.task"] = task
+do
+	local from <const>, session <const>, kind <const>, msg <const> = native.recv_message()
+	assert(kind == MESSAGE_REQUEST)
+	resume_thread(new_request_thread(from, session), start, msg)
+end
+
+-- Tail-call the message loop to release the startup frame.
+return run()

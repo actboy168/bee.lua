@@ -1,0 +1,332 @@
+local socket <const> = require "socket"
+local http <const> = {}
+
+local HEADER_LIMIT <const> = 8192
+
+local function has_token(value, token)
+	if type(value) == "table" then
+		value = table.concat(value, ",")
+	end
+	return value and ("," .. value:lower() .. ","):find(",%s*" .. token .. "%s*,") ~= nil
+end
+
+local function request_head(method, host, url, header, length)
+	local lines <const> = { string.format("%s %s HTTP/1.1", method, url) }
+	local connection, has_host, chunked
+	if header then
+		for k, v in pairs(header) do
+			local name <const> = k:lower()
+			if name == "host" then
+				has_host = true
+			elseif name == "connection" then
+				connection = v
+			elseif name == "transfer-encoding" then
+				chunked = v:lower() == "chunked"
+			end
+			if name ~= "content-length" then
+				lines[#lines + 1] = string.format("%s: %s", k, v)
+			end
+		end
+	end
+	if not has_host then
+		lines[#lines + 1] = "Host: " .. host
+	end
+	if not connection then
+		lines[#lines + 1] = "Connection: keep-alive"
+	end
+	if not chunked and (length or (method ~= "GET" and method ~= "HEAD")) then
+		lines[#lines + 1] = string.format("Content-Length: %d", length or 0)
+	end
+	return table.concat(lines, "\r\n") .. "\r\n\r\n", not has_token(connection, "close")
+end
+
+local function read_headers(conn, header, limit)
+	local name
+	while true do
+		local line <const> = assert(conn:readline("\r\n", limit - 2), "Incomplete HTTP headers")
+		if line == "" then
+			return
+		end
+		limit = limit - #line - 2
+		if line:byte() == 9 and name then
+			header[name] = header[name] .. line:sub(2)
+		else
+			local key <const>, value <const> = line:match("^([^:]+):%s*(.-)%s*$")
+			name = assert(key, "Invalid HTTP response header"):lower()
+			local previous <const> = header[name]
+			if type(previous) == "table" then
+				previous[#previous + 1] = value
+			elseif previous then
+				header[name] = { previous, value }
+			else
+				header[name] = value
+			end
+		end
+	end
+end
+
+local function response_head(conn, method, header)
+	header = header or {}
+	local version, code
+	repeat
+		local line <const> = conn:readline("\r\n", HEADER_LIMIT - 2)
+		if not line then
+			-- readline 在 EOF 时会保留不足一行的字节。
+			assert(not code and not conn:read(), "Incomplete HTTP response")
+			return nil
+		end
+		version, code = line:match("^HTTP/(%d+%.%d+)%s+(%d%d%d)")
+		code = assert(tonumber(code), "Invalid HTTP status line")
+		local interim <const> = code < 200 and code ~= 101
+		read_headers(conn, interim and {} or header, HEADER_LIMIT - #line - 2)
+	until not interim
+
+	local connection <const> = header.connection
+	local keep <const> = version == "1.1" or has_token(connection, "keep%-alive")
+	local response <const> = {
+		conn = conn,
+		header = header,
+		status = code,
+		connected = true,
+		keepalive = keep and not has_token(connection, "close") and code ~= 101,
+	}
+	local encoding <const> = header["transfer-encoding"]
+	local length <const> = header["content-length"]
+	if method == "HEAD" or code == 204 or code == 304 or code < 200 then
+		response.remaining = 0
+	elseif encoding and encoding:lower() ~= "identity" then
+		assert(encoding:lower() == "chunked", "Unsupported transfer-encoding")
+		response.chunked = true
+	elseif length then
+		local n <const> = math.tointeger(length)
+		assert(n and n >= 0, "Invalid Content-Length")
+		response.remaining = n
+	else
+		-- 响应体由 EOF 定界，无法复用连接。
+		response.keepalive = false
+	end
+	return response
+end
+
+-- 返回一块响应体和是否已经读到本次响应的边界。
+local function read_body_chunk(response)
+	local conn <const> = response.conn
+	local n = response.remaining
+	if response.chunked and not n then
+		local line <const> = assert(conn:readline("\r\n", 128), "Missing HTTP chunk size")
+		n = tonumber(line:match("^[^;]*"), 16)
+		assert(n and n >= 0, "Invalid HTTP chunk size")
+		if n == 0 then
+			read_headers(conn, response.header, HEADER_LIMIT)
+			return nil, true
+		end
+	elseif not n then
+		local data <const> = conn:read()
+		return data, not data
+	end
+
+	local data <const> = assert(conn:readsome(n), "Incomplete HTTP response body")
+	n = n - #data
+	if n == 0 and response.chunked then
+		assert(conn:read(2) == "\r\n", "Invalid HTTP chunk terminator")
+		n = nil
+	end
+	response.remaining = n
+	return data, n == 0
+end
+
+local function endpoint(host)
+	local scheme, authority = host:match("^(%a+)://(.+)$")
+	scheme = scheme and scheme:lower() or "http"
+	authority = authority or host
+	assert(scheme == "http" or scheme == "https", "Invalid protocol: " .. scheme)
+	local addr, port = authority:match("^%[([^%]]+)%]:(%d+)$")
+	if not addr then
+		addr, port = authority:match("^([^:]+):(%d+)$")
+	end
+	if not addr then
+		addr = authority:match("^%[([^%]]+)%]$") or authority
+		if addr:find(":") then
+			authority = "[" .. addr .. "]"
+		end
+	end
+	local tls <const> = scheme == "https"
+	port = tonumber(port) or (tls and 443 or 80)
+	return tls and "tls" or "tcp", addr, port, authority, scheme .. "://" .. addr .. ":" .. port
+end
+
+-- 池中只有空闲连接。正在上传或读取响应的请求独占连接。
+local pool = {}
+
+function http.clear_pool()
+	local old <const> = pool
+	pool = {}
+	for _, conns in pairs(old) do
+		for _, conn in ipairs(conns) do
+			conn:close()
+		end
+	end
+end
+
+local function close(self, err)
+	local conn <const> = self.conn
+	self.conn, self.connected, self.data, self.pos = nil, nil, nil, nil
+	if conn then
+		conn:close(err)
+	end
+end
+
+local function release(self)
+	if not self.key then
+		return close(self)
+	end
+	local conns <const> = pool[self.key] or {}
+	pool[self.key] = conns
+	conns[#conns + 1] = self.conn
+	self.conn, self.connected = nil, nil
+end
+
+local function checked(self, f, ...)
+	local ok <const>, a <const>, b <const> = pcall(f, ...)
+	if not ok then
+		close(self)
+		error(a, 0)
+	end
+	return a, b
+end
+
+local function read_body(self)
+	if self.conn then
+		local data <const>, done <const> = checked(self, read_body_chunk, self)
+		if done then
+			release(self)
+		end
+		return data
+	end
+end
+
+local response <const> = socket.stream(read_body)
+response.close, response.__close = close, close
+
+function response:padding()
+	return self:read(), self
+end
+response.__call = response.padding
+
+-- 行可以跨越 HTTP chunk，最后一行也可能没有换行符。
+local readline <const> = response.readline
+function response:readline()
+	local line <const> = readline(self, "\n")
+	if not line then
+		return self:read()
+	end
+	return line:sub(-1) == "\r" and line:sub(1, -2) or line
+end
+
+local function read_response(conn, key, method, recvheader)
+	local resp <const> = response_head(conn, method, recvheader)
+	if not resp then
+		return nil, "Missing HTTP status line"
+	end
+	resp.key = resp.keepalive and key
+	if resp.remaining == 0 then
+		release(resp)
+	end
+	return setmetatable(resp, response)
+end
+
+local function read_all(resp)
+	local parts <const> = {}
+	for data in resp do
+		parts[#parts + 1] = data
+	end
+	return resp.status, table.concat(parts)
+end
+
+local writer <const> = {}
+writer.__index = writer
+writer.close, writer.__close = close, close
+
+local function write_body(self, data)
+	assert(#data <= self.remaining, "Request body exceeds Content-Length")
+	assert(self.conn:write(data))
+	self.remaining = self.remaining - #data
+end
+
+function writer:write(data)
+	assert(self.conn, "Request already closed")
+	if data and #data > 0 then
+		checked(self, write_body, self, data)
+	end
+end
+
+function writer:finish()
+	assert(self.conn, "Request already closed")
+	if self.remaining ~= 0 then
+		close(self)
+		error("Incomplete request body")
+	end
+	local resp <const>, err <const> = checked(self, read_response, self.conn, self.key, self.method, self.recvheader)
+	if not resp then
+		close(self)
+		error(err)
+	end
+	self.conn = nil
+	return read_all(resp)
+end
+
+local function begin(conn, key, head, method, recvheader, content, length)
+	local ok, err = conn:write(head)
+	if ok and content then
+		ok, err = conn:write(content)
+	end
+	if not ok then
+		return nil, err
+	end
+	if length then
+		return setmetatable({
+			conn = conn, key = key, method = method, recvheader = recvheader, remaining = length,
+		}, writer)
+	end
+	return read_response(conn, key, method, recvheader)
+end
+
+local function request(method, hostname, url, recvheader, header, content, length)
+	local protocol <const>, addr <const>, port <const>, host <const>, key <const> = endpoint(hostname)
+	local head <const>, keep <const> = request_head(method, host, url, header, length or (content and #content))
+	local idle <const> = pool[key]
+	local conn = idle and table.remove(idle)
+	if idle and #idle == 0 then
+		pool[key] = nil
+	end
+	while true do
+		local reused <const> = conn ~= nil
+		conn = conn or assert(socket.connect(protocol, addr, port))
+		local ok <const>, result <const>, err <const> = pcall(begin, conn, keep and key, head, method, recvheader, content, length)
+		if ok and result then
+			return result
+		end
+		conn:close()
+		if not ok or not reused then
+			error(err or result, 0)
+		end
+		-- 仅在池连接写失败或没收到状态行时重试一次。解析失败不重发。
+		conn = nil
+	end
+end
+
+function http.request(method, hostname, url, recvheader, header, content)
+	return read_all(request(method, hostname, url, recvheader, header, content))
+end
+
+function http.request_stream_response(method, hostname, url, recvheader, header, content)
+	return request(method, hostname, url, recvheader, header, content)
+end
+
+function http.request_stream_body(method, hostname, url, recvheader, header, content_length)
+	local length <const> = math.tointeger(content_length)
+	assert(length and length >= 0, "Invalid Content-Length")
+	return request(method, hostname, url, recvheader, header, nil, length)
+end
+
+return http

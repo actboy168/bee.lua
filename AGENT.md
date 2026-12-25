@@ -65,12 +65,15 @@ Lua 用户代码
   - `bee/async/` — 平台原生异步 I/O（Windows: IOCP，Linux: io_uring/epoll，macOS: GCD）
   - `bee/subprocess/` — 子进程管理，支持 stdin/stdout/stderr 管道
   - `bee/filewatch/` — 文件系统监控（inotify / FSEvents / ReadDirectoryChangesW）
+  - `bee/task/` — 服务调度、消息队列和定时器，宿主与服务绑定见 `binding/lua_task*.cpp`
   - `bee/thread/` — 线程、自旋锁、原子操作、信号量
   - `bee/lua/` — Lua 绑定基础设施、错误处理和进程内消息序列化
   - `bee/sys/` — 路径、文件句柄、错误码的平台抽象
   - `bee/crash/` — 栈展开与崩溃报告
 
 - **`binding/`** — 每个模块对应一个 `lua_*.cpp`，负责注册 Lua 模块、类型转换和 userdata 生命周期管理。
+
+- **`lualib/`** — Lua 服务运行时 `service.lua`、连接接口 `socket.lua` 和 HTTP 客户端 `httpc.lua`。网络服务入口在 `service/network.lua`，见 [docs/task.md](docs/task.md)。
 
 - **`compile/`** — 用 Lua 编写的构建配置。`common.lua` 包含编译器标志和 Lua 版本选择；`make.lua` 是入口。
 
@@ -90,9 +93,9 @@ Lua 用户代码
 - `async_macos.cpp` — macOS (GCD)
 - `async_win.cpp` — Windows (IOCP)
 
-### Lua 模块（均在 `bee.*` 命名空间下）
+### 原生 Lua 模块（`bee.*`）
 
-`socket`、`subprocess`、`thread`、`async`、`filesystem`、`filewatch`、`channel`、`epoll`、`select`、`serialization`、`time`、`crash`、`debugging`、`platform`、`sys`、`windows`
+`socket`、`tls`、`subprocess`、`thread`、`task`、`async`、`filesystem`、`filewatch`、`channel`、`epoll`、`select`、`serialization`、`time`、`crash`、`debugging`、`platform`、`sys`、`windows`
 
 ### 自定义 Lua 补丁
 

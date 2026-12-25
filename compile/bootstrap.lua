@@ -1,6 +1,7 @@
 local lm = require "luamake"
 
 lm:src "source_bootstrap" {
+    defines = "BEE_STATIC",
     includes = {
         ".",
         lm.luadir,
@@ -68,9 +69,11 @@ if not lm.notest then
     local tests = {}
     local fs = require "bee.filesystem"
     local rootdir = fs.path(lm.workdir)
-    for file in fs.pairs_r(rootdir / "test") do
-        if file:extension() == ".lua" then
-            tests[#tests+1] = fs.relative(file, rootdir):lexically_normal():string()
+    for _, dir in ipairs { "test", "lualib", "service", "benchmark/task" } do
+        for file in fs.pairs_r(rootdir / dir) do
+            if file:extension() == ".lua" then
+                tests[#tests+1] = fs.relative(file, rootdir):lexically_normal():string()
+            end
         end
     end
     table.sort(tests)

@@ -14,10 +14,10 @@ local msg_size = tonumber(arg and arg[3]) or 4096
 local function load_backend(name)
     package.loaded["net_epoll"] = nil
     package.loaded["net_async"] = nil
-    package.loaded["ltask"]     = nil
+    package.loaded["net_loop"]  = nil
 
     local net                   = require(name == "epoll" and "net_epoll" or "net_async")
-    local ltask                 = require "ltask"
+    local loop                  = require "net_loop"
 
     local socket                = require "bee.socket"
     local probe                 = assert(socket.create "tcp")
@@ -25,13 +25,13 @@ local function load_backend(name)
     local _, port = probe:info("socket"):value()
     probe:close()
 
-    return net, ltask, port
+    return net, loop, port
 end
 
-local function run_loop(net, ltask, finish_token)
+local function run_loop(net, loop, finish_token)
     local exit_loop = false
     net.fork(function ()
-        ltask.wait(finish_token)
+        loop.wait(finish_token)
         exit_loop = true
     end)
     while not exit_loop do
@@ -48,7 +48,7 @@ end
 
 -- 公共框架：启动 echo 服务端，并发运行 client_fn，返回统计
 local function run_bench(backend_name, conns_count, client_fn)
-    local net, ltask, port = load_backend(backend_name)
+    local net, loop, port = load_backend(backend_name)
     local done             = 0
     local total_msg        = 0
     local total_lat        = 0
@@ -59,7 +59,7 @@ local function run_bench(backend_name, conns_count, client_fn)
         total_msg = total_msg + ok_msgs
         total_lat = total_lat + (lat_sum or 0)
         done      = done + 1
-        if done >= conns_count then ltask.wakeup(token) end
+        if done >= conns_count then loop.wakeup(token) end
     end
 
     net.fork(function ()
@@ -94,7 +94,7 @@ local function run_bench(backend_name, conns_count, client_fn)
     end
 
     local t0 = time.monotonic()
-    run_loop(net, ltask, token)
+    run_loop(net, loop, token)
     local elapsed = time.monotonic() - t0
 
     return {

@@ -1,4 +1,4 @@
-local ltask = require "ltask"
+local loop = require "net_loop"
 local socket = require "bee.socket"
 local epoll = require "bee.epoll"
 
@@ -98,7 +98,7 @@ local function close(s)
     end
     if s.wait_close then
         for _, token in ipairs(s.wait_close) do
-            ltask.wakeup(token)
+            loop.wakeup(token)
         end
     end
 end
@@ -126,7 +126,7 @@ local function close_read(s)
         fd_clr_read(s)
         if s.wait_read then
             for i, token in ipairs(s.wait_read) do
-                ltask.wakeup(token)
+                loop.wakeup(token)
                 s.wait_read[i] = nil
             end
         end
@@ -145,14 +145,14 @@ local function stream_dispatch_read(s)
         local token = s.wait_read[1]
         local n = token[1]
         if n == nil then
-            ltask.wakeup(token, s.readbuf)
+            loop.wakeup(token, s.readbuf)
             s.readbuf = ""
             table.remove(s.wait_read, 1)
         else
             if n > #s.readbuf then
                 break
             end
-            ltask.wakeup(token, s.readbuf:sub(1, n))
+            loop.wakeup(token, s.readbuf:sub(1, n))
             s.readbuf = s.readbuf:sub(n + 1)
             table.remove(s.wait_read, 1)
         end
@@ -201,7 +201,7 @@ local function stream_on_write(s)
         local n, err = s.fd:send(data[1])
         if n == nil then
             for i, token in ipairs(s.wait_write) do
-                ltask.interrupt(token, err or "Write close.")
+                loop.interrupt(token, err or "Write close.")
                 s.wait_write[i] = nil
             end
             close_write(s)
@@ -211,7 +211,7 @@ local function stream_on_write(s)
         else
             if n == #data[1] then
                 local token = table.remove(s.wait_write, 1)
-                ltask.wakeup(token, n)
+                loop.wakeup(token, n)
                 if #s.wait_write == 0 then
                     fd_clr_write(s)
                     return
@@ -312,9 +312,9 @@ end
 function S.accept(h)
     local fd = assert(handle[h], "Invalid fd.")
     local s = status[fd]
-    s.on_read = ltask.wakeup
+    s.on_read = loop.wakeup
     fd_set_read(s)
-    ltask.wait(s)
+    loop.wait(s)
     local newfd, err = fd:accept()
     if not newfd then
         return nil, err
@@ -344,7 +344,7 @@ function S.send(h, data)
         local token = { data }
         s.wait_write[#s.wait_write + 1] = token
         fd_set_write(s)
-        return ltask.wait(token)
+        return loop.wait(token)
     end
     -- 乐观写：直接尝试发送，避免不必要的 epoll 往返
     local n, err = s.fd:send(data)
@@ -357,13 +357,13 @@ function S.send(h, data)
         local token = { data }
         s.wait_write[#s.wait_write + 1] = token
         fd_set_write(s)
-        return ltask.wait(token)
+        return loop.wait(token)
     elseif n < #data then
         -- 部分写入：剩余数据入队等 EPOLLOUT
         local token = { data:sub(n + 1) }
         s.wait_write[#s.wait_write + 1] = token
         fd_set_write(s)
-        return ltask.wait(token)
+        return loop.wait(token)
     else
         -- 全部写完，直接返回
         return n
@@ -394,7 +394,7 @@ function S.recv(h, n)
             local token = {
             }
             s.wait_read[#s.wait_read + 1] = token
-            return ltask.wait(token)
+            return loop.wait(token)
         end
         local ret = s.readbuf
         if sz > kMaxReadBufSize then
@@ -413,7 +413,7 @@ function S.recv(h, n)
         else
             local token = { n }
             s.wait_read[#s.wait_read + 1] = token
-            return ltask.wait(token)
+            return loop.wait(token)
         end
     end
 end
@@ -430,7 +430,7 @@ function S.close(h)
             else
                 s.wait_close = { token }
             end
-            ltask.wait(token)
+            loop.wait(token)
         end
         handle[h] = nil
         handle[fd] = nil
@@ -450,7 +450,7 @@ local fd_mt = {}
 fd_mt.__index = fd_mt
 
 function fd_mt:accept(...)
-    local fd, err = ltask.call("accept", self.fd, ...)
+    local fd, err = loop.call("accept", self.fd, ...)
     if not fd then
         return nil, err
     end
@@ -458,19 +458,19 @@ function fd_mt:accept(...)
 end
 
 function fd_mt:send(...)
-    return ltask.call("send", self.fd, ...)
+    return loop.call("send", self.fd, ...)
 end
 
 function fd_mt:recv(...)
-    return ltask.call("recv", self.fd, ...)
+    return loop.call("recv", self.fd, ...)
 end
 
 function fd_mt:close(...)
-    return ltask.call("close", self.fd, ...)
+    return loop.call("close", self.fd, ...)
 end
 
 function fd_mt:is_closed(...)
-    return ltask.call("is_closed", self.fd, ...)
+    return loop.call("is_closed", self.fd, ...)
 end
 
 local net = {}
@@ -482,7 +482,7 @@ function net.wait(timeout)
 end
 
 function net.listen(...)
-    local fd, err = ltask.call("listen", ...)
+    local fd, err = loop.call("listen", ...)
     if not fd then
         return nil, err
     end
@@ -490,17 +490,17 @@ function net.listen(...)
 end
 
 function net.connect(...)
-    local fd, err = ltask.call("connect", ...)
+    local fd, err = loop.call("connect", ...)
     if not fd then
         return nil, err
     end
     return setmetatable({ fd = fd }, fd_mt)
 end
 
-net.fork = ltask.fork
-net.schedule = ltask.schedule
-net.yield = ltask.yield
+net.fork = loop.fork
+net.schedule = loop.schedule
+net.yield = loop.yield
 
-ltask.dispatch(S)
+loop.dispatch(S)
 
 return net

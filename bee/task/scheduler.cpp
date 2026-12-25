@@ -1,0 +1,243 @@
+#include <bee/task/scheduler.h>
+#include <bee/thread/lock.h>
+#include <bee/time.h>
+
+#include <array>
+#include <cassert>
+#include <utility>
+
+namespace bee::task {
+
+    void
+    scheduler::ready_queue::push(service_id id) noexcept {
+        assert(id && size() < kMaxService);
+        jobs_[tail_++ % kMaxService] = id;
+    }
+
+    bool
+    scheduler::ready_queue::pop(service_id &id) noexcept {
+        if (head_ == tail_)
+            return false;
+        id = jobs_[head_++ % kMaxService];
+        return true;
+    }
+
+    scheduler::scheduler(int n, std::string_view source, const char *chunkname)
+        : workers_(n)
+        , scan_end_(n)
+        , service_source(source)
+        , service_chunkname(chunkname) {
+        for (int i = 0; i < n; ++i) {
+            workers_[i].sched     = this;
+            workers_[i].worker_id = i;
+        }
+    }
+
+    bool
+    scheduler::set_event(service &s, async::event &ev) noexcept {
+        // Publish under the same lock that serializes dispatch and shutdown.
+        const bee::lock_guard guard(dispatch_lock_);
+        return s.set_event(ev);
+    }
+
+    void
+    scheduler::wakeup_service(service &s) {
+        if (s.wakeup())
+            ready_.push(s.id);
+    }
+
+    void
+    scheduler::dispatch_message(service &from) {
+        auto &request     = from.request;
+        auto &msg         = request.out;
+        auto *to          = services.find(request.target);
+        const auto result = to ? services.deliver(from, *to) : receipt::dead;
+        if (result == receipt::accepted) {
+            wakeup_service(*to);
+        } else if (request.target.value == kServiceIdHost && from.id.value == kServiceIdRoot &&
+                   startup_ == message_type::request && msg->session == kHostSession && msg->type != message_type::request) {
+            // The host has exactly one outstanding RPC, the root's initialization.
+            startup_ = msg->type;
+            msg.reset();
+        } else if (request.op == service_op::none && msg->type != message_type::request) {
+            // An automatic reply has no continuation. Its requester is gone.
+            msg.reset();
+        } else {
+            // Leave rejected messages with their sender until the next resume.
+            request.result = result;
+        }
+    }
+
+    // Allocation keeps the packed init RPC in the creator's outbox.
+    // Activation submits it with the same wakeup rules as a regular RPC.
+    bool
+    scheduler::dispatch_operation(service &caller) {
+        auto &request = caller.request;
+        switch (request.op) {
+        case service_op::none:
+        case service_op::wait_receipt:
+            if (request.out && request.result == receipt::accepted)
+                dispatch_message(caller);
+            return request.runnable || request.op == service_op::wait_receipt || request.result != receipt::accepted;
+        case service_op::allocate:
+        case service_op::allocate_foreground: {
+            auto *child    = services.allocate(&caller, request.op == service_op::allocate_foreground);
+            request.target = child ? child->id : service_id {};
+            if (!child)
+                request.out.reset();
+            break;
+        }
+        case service_op::activate: {
+            auto &child    = *services.find(request.target);
+            request.result = services.activate(child, &caller);
+            request.op     = service_op::none;
+            if (request.result == receipt::accepted)
+                wakeup_service(child);
+            else
+                services.erase(child);
+            return request.runnable || request.result != receipt::accepted;
+        }
+        case service_op::rollback:
+            request.out.reset();
+            services.erase(*services.find(request.target));
+            break;
+        }
+        request.op = service_op::none;
+        return true;
+    }
+
+    // Return all sender credits before delivering any messages in this batch.
+    bool
+    scheduler::dispatch_completed(worker_states &states) {
+        std::array<service *, kMaxWorker> jobs;
+        auto end     = jobs.begin();
+        int next_end = 0;
+        for (int i = 0; i < scan_end_; ++i) {
+            auto &worker     = workers_[i];
+            const auto state = worker.state.load(std::memory_order_acquire);
+            if (state == worker_state::parked)
+                continue;
+            next_end = i + 1;
+            if (state == worker_state::ready) {
+                states.ready[i] = true;
+                continue;
+            }
+            if (state == worker_state::running) {
+                states.running[i] = true;
+                continue;
+            }
+            // A completed slot becomes idle in this same dispatch.
+            states.idle[i] = true;
+            if (state != worker_state::done)
+                continue;
+            worker.state.store(worker_state::idle, std::memory_order_relaxed);
+            const auto id = worker.job;
+            auto *s       = services.find(id);
+            if (id.value == kServiceIdRoot && s->status() == service_status::exiting)
+                return false;
+            if (auto from = std::exchange(s->request.consumed, {}))
+                services.release_credit(from);
+            *end++ = s;
+        }
+        scan_end_ = next_end;
+
+        for (auto it = jobs.begin(); it != end; ++it) {
+            auto &s           = **it;
+            const auto status = s.status();
+            if (status == service_status::exiting) {
+                // Fail outstanding calls before any finalizer can block.
+                // Keep the slot for the VM's last turn.
+                services.retire(s, timers);
+                while (auto *caller = services.fail_next_call(s))
+                    wakeup_service(*caller);
+                ready_.push(s.id);
+            } else if (status == service_status::dead) {
+                services.erase(s);
+            } else {
+                assert(status == service_status::active);
+                const bool resume = dispatch_operation(s);
+                s.update_timer(timers);
+                if (!resume && !s.has_message())
+                    s.mark_idle();
+                else
+                    ready_.push(s.id);
+            }
+        }
+        return startup_ == message_type::request || (started() && services.has_foreground());
+    }
+
+    bool
+    scheduler::assign_next(worker_thread &worker) {
+        if (!ready_.pop(worker.job))
+            return false;
+        if (worker.worker_id >= scan_end_)
+            scan_end_ = worker.worker_id + 1;
+        worker.state.store(worker_state::ready, std::memory_order_release);
+        return true;
+    }
+
+    bool
+    scheduler::steal_job(worker_thread &worker, const worker_states &states) {
+        if (states.ready.none())
+            return false;
+        // Recheck only ready candidates to avoid a costly CAS on jobs
+        // claimed since the initial scan.
+        for (int i = 0; i < scan_end_; ++i) {
+            if (!states.ready[i])
+                continue;
+            auto &other   = workers_[i];
+            auto expected = worker_state::ready;
+            if (other.ready() && other.state.compare_exchange_strong(expected, worker_state::idle)) {
+                worker.job = other.job;
+                worker.state.store(worker_state::ready, std::memory_order_release);
+                return true;
+            }
+        }
+        return false;
+    }
+
+    // Return whether the owner has a job. Under dispatch_lock_, idle and
+    // parked slots remain available until this scheduler assigns them.
+    bool
+    scheduler::dispatch(worker_thread &owner) {
+        worker_states states;
+        if (!dispatch_completed(states)) {
+            quit_all_workers();
+            return false;
+        }
+
+        const int waiter = waiter_.load();
+        // If every worker is busy the next scheduler also checks deadlines.
+        if (waiter == kNoWorker || waiter == owner.worker_id) {
+            const auto timeout = timers.next_expire_ms();
+            if (timeout && *timeout == 0) {
+                const auto now = bee::time::monotonic_ms();
+                while (const service_id id { timers.pop_due(now) }) {
+                    auto &s = *services.find(id);
+                    s.timer_expired();
+                    wakeup_service(s);
+                }
+            }
+        }
+        // Another scheduler may already have given us a job before we took the lock.
+        const bool assigned = states.ready[owner.worker_id];
+        const auto keep     = assigned ? 0u : 1u;
+        for (int i = 0; i < worker_count() && ready_.size() > keep; ++i) {
+            if (i == owner.worker_id || states.ready[i] || states.running[i])
+                continue;
+            auto &worker = workers_[i];
+            assign_next(worker);
+            if (!states.idle[i]) {
+                if (i == waiter)
+                    timers.notify();
+                else
+                    worker.trigger.notify();
+            }
+        }
+        if (assigned || assign_next(owner))
+            return true;
+        // The timer waiter dispatches due work without stealing.
+        return states.idle[owner.worker_id] && steal_job(owner, states);
+    }
+
+}  // namespace bee::task

@@ -1,4 +1,4 @@
-local ltask = require "ltask"
+local loop = require "net_loop"
 local socket = require "bee.socket"
 local async = require "bee.async"
 
@@ -34,21 +34,20 @@ local function close_stream(s)
     s.closed = true
     if s.wait_read then
         for i, token in ipairs(s.wait_read) do
-            ltask.wakeup(token)
+            loop.wakeup(token)
             s.wait_read[i] = nil
         end
     end
     if s.wb then
         for _, token in ipairs(s.wait_write) do
-            ltask.wakeup(token)
+            loop.wakeup(token)
         end
         s.wait_write = {}
-        s.wb:close()
         s.wb = nil
     end
     if s.wait_close then
         for _, token in ipairs(s.wait_close) do
-            ltask.wakeup(token)
+            loop.wakeup(token)
         end
         s.wait_close = nil
     end
@@ -57,16 +56,12 @@ local function close_stream(s)
 end
 
 local function stream_submit_read(s)
-    if s.closed or s.rb_in_flight then
-        return
-    end
-    if asfd:submit_read(s.rb, s.fd, s) then
-        s.rb_in_flight = true
+    if not s.closed and s.rb:submit() == nil then
+        close_stream(s)
     end
 end
 
 local function stream_on_read(s, bytes)
-    s.rb_in_flight = false
     if not bytes or bytes == 0 then
         close_stream(s)
         return
@@ -79,54 +74,28 @@ local function stream_on_read(s, bytes)
             break
         end
         table.remove(s.wait_read, 1)
-        ltask.wakeup(token, data)
+        loop.wakeup(token, data)
     end
-    if not s.closed then
-        stream_submit_read(s)
-    end
+    stream_submit_read(s)
 end
 
--- Submit the writebuf to the async layer if not already in-flight.
-local function stream_submit_write(s)
-    if s.closed or not s.wb or s.wb_in_flight then
-        return
-    end
-    if s.wb:buffered() == 0 then
-        return
-    end
-    if not asfd:submit_write(s.wb, s.fd, s) then
-        close_stream(s)
-        return
-    end
-    s.wb_in_flight = true
-end
-
--- Called when a submit_write completion arrives (queue fully drained).
 local function stream_on_write(s)
-    s.wb_in_flight = false
-    -- Wake up all blocked writers.
     local ww = s.wait_write
     s.wait_write = {}
     for _, token in ipairs(ww) do
-        ltask.wakeup(token)
-    end
-    -- If more data was enqueued while draining, resubmit.
-    if s.wb and s.wb:buffered() > 0 then
-        stream_submit_write(s)
+        loop.wakeup(token)
     end
 end
 
 local function create_stream(newfd)
     local s = {
-        fd           = newfd,
-        rb           = async.readbuf(kRbSize),
-        wb           = async.writebuf(kWbSize),
-        wait_read    = {},
-        wait_write   = {},
-        rb_in_flight = false,
-        wb_in_flight = false,
-        closed       = false,
+        fd         = newfd,
+        wait_read  = {},
+        wait_write = {},
+        closed     = false,
     }
+    s.rb = asfd:readbuf(newfd, kRbSize, s)
+    s.wb = asfd:writebuf(newfd, s)
     status[newfd] = s
     newfd:option("nodelay", 1)
     stream_submit_read(s)
@@ -184,7 +153,7 @@ function S.connect(protocol, host, port)
         fd:close()
         return nil, cerr
     end
-    local result = ltask.wait(wait_token)
+    local result = loop.wait(wait_token)
     if not result then
         fd:close()
         return nil, "connect failed"
@@ -198,7 +167,7 @@ function S.accept(h)
     assert(s.is_listener, "Not a listener.")
     local wait_token = {}
     asfd:submit_accept(fd, wait_token)
-    local newfd = ltask.wait(wait_token)
+    local newfd = loop.wait(wait_token)
     if not newfd then
         return nil, "accept failed"
     end
@@ -219,17 +188,16 @@ function S.send(h, data)
     if data == "" then
         return
     end
-    -- Enqueue; wb:write returns true when buffered >= hwm (backpressure).
-    local full = s.wb:write(data)
-    -- Kick off a submit if nothing is currently in-flight.
-    if not s.wb_in_flight then
-        stream_submit_write(s)
+    local buffered = s.wb:write(data)
+    local ok, err = s.wb:submit()
+    if ok == nil then
+        close_stream(s)
+        return nil, err
     end
-    -- Block if we pushed the buffer over hwm.
-    if full then
+    if buffered >= kWbSize then
         local token = {}
         s.wait_write[#s.wait_write+1] = token
-        ltask.wait(token)
+        loop.wait(token)
     end
     return true
 end
@@ -242,17 +210,13 @@ function S.recv(h, n)
         return
     end
     local data = s.rb:read(n)
-    if data then
-        stream_submit_read(s)
+    stream_submit_read(s)
+    if data or s.closed then
         return data
-    end
-    if s.closed then
-        return
     end
     local token = { n }
     s.wait_read[#s.wait_read+1] = token
-    stream_submit_read(s)
-    return ltask.wait(token)
+    return loop.wait(token)
 end
 
 function S.close(h)
@@ -278,7 +242,7 @@ local fd_mt = {}
 fd_mt.__index = fd_mt
 
 function fd_mt:accept(...)
-    local fd, err = ltask.call("accept", self.fd, ...)
+    local fd, err = loop.call("accept", self.fd, ...)
     if not fd then
         return nil, err
     end
@@ -286,43 +250,43 @@ function fd_mt:accept(...)
 end
 
 function fd_mt:send(...)
-    return ltask.call("send", self.fd, ...)
+    return loop.call("send", self.fd, ...)
 end
 
 function fd_mt:recv(...)
-    return ltask.call("recv", self.fd, ...)
+    return loop.call("recv", self.fd, ...)
 end
 
 function fd_mt:close(...)
-    return ltask.call("close", self.fd, ...)
+    return loop.call("close", self.fd, ...)
 end
 
 function fd_mt:is_closed(...)
-    return ltask.call("is_closed", self.fd, ...)
+    return loop.call("is_closed", self.fd, ...)
 end
 
 local net = {}
 
 function net.wait(timeout)
     for op, udata, st, data in asfd:wait(timeout) do
-    if op == OP_READ then
+        if op == OP_READ then
             stream_on_read(udata, st == SUCCESS and data or nil)
-    elseif op == OP_WRITE then
+        elseif op == OP_WRITE then
             if st == SUCCESS then
                 stream_on_write(udata)
             else
                 close_stream(udata)
             end
         elseif op == OP_ACCEPT then
-            ltask.wakeup(udata, st == SUCCESS and data or nil)
+            loop.wakeup(udata, st == SUCCESS and data or nil)
         elseif op == OP_CONNECT then
-            ltask.wakeup(udata, st == SUCCESS and true or nil)
+            loop.wakeup(udata, st == SUCCESS and true or nil)
         end
     end
 end
 
 function net.listen(...)
-    local fd, err = ltask.call("listen", ...)
+    local fd, err = loop.call("listen", ...)
     if not fd then
         return nil, err
     end
@@ -330,17 +294,17 @@ function net.listen(...)
 end
 
 function net.connect(...)
-    local fd, err = ltask.call("connect", ...)
+    local fd, err = loop.call("connect", ...)
     if not fd then
         return nil, err
     end
     return setmetatable({ fd = fd }, fd_mt)
 end
 
-net.fork = ltask.fork
-net.schedule = ltask.schedule
-net.yield = ltask.yield
+net.fork = loop.fork
+net.schedule = loop.schedule
+net.yield = loop.yield
 
-ltask.dispatch(S)
+loop.dispatch(S)
 
 return net

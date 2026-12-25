@@ -1,6 +1,6 @@
 ---
 name: bee-lua
-description: bee.lua 运行时库指南——Lua 5.4/5.5 上的跨平台系统级绑定（异步 I/O、网络、子进程、线程、文件系统、文件监控、崩溃 dump）。当需要在本项目里编写、修改或排查使用 `require "bee.*"` 的 Lua 代码，涉及 socket/select/epoll/async、thread/channel/serialization、subprocess、filesystem/filewatch、time/sys/crash/debugging/windows，或需要按平台差异处理行为时，使用本 skill。即使用户没有明确提到 bee.lua，只要上下文是在调用 `bee` 命名空间下的模块，也应使用。不要用于纯 Lua 语言/标准库问题、与 bee 无关的第三方 C 模块，或本项目 C++ 层 `bee/`、`binding/` 的实现细节（那些看源码）。
+description: bee.lua 运行时库指南——Lua 5.4/5.5 上的跨平台系统级绑定（异步 I/O、网络、子进程、线程、文件系统、文件监控、崩溃 dump）。当需要在本项目里编写、修改或排查使用 `require "bee.*"` 的 Lua 代码，涉及 socket/select/epoll/async、task/thread/channel/serialization、subprocess、filesystem/filewatch、time/sys/crash/debugging/windows，或需要按平台差异处理行为时，使用本 skill。即使用户没有明确提到 bee.lua，只要上下文是在调用 `bee` 命名空间下的模块，也应使用。不要用于纯 Lua 语言/标准库问题、与 bee 无关的第三方 C 模块，或本项目 C++ 层 `bee/`、`binding/` 的实现细节（那些看源码）。
 ---
 
 # bee.lua
@@ -28,10 +28,14 @@ Lua 扩展库，为 Lua 5.4 / 5.5 提供系统级原生绑定。
 | `bee.time` | `meta/time.lua` | 墙钟 / 单调 / 线程 CPU 时间 |
 | `bee.sys` | `meta/sys.lua` | 可执行文件路径、文件锁 |
 | `bee.socket` | `meta/socket.lua` | TCP/UDP/Unix socket |
+| `bee.tls` | `meta/tls.lua` | TLS 上下文、握手、加解密 |
+| `socket` | `meta/lualib/socket.lua` | bee.task 服务内的 TCP/TLS 连接 |
+| `httpc` | `meta/lualib/httpc.lua` | bee.task 服务内的 HTTP/HTTPS 客户端 |
 | `bee.select` | `meta/select.lua` | select 风格多路复用 |
 | `bee.epoll` | `meta/epoll.lua` | epoll 风格多路复用（Windows 走 IOCP） |
 | `bee.async` | `meta/async.lua` | 异步 I/O（IOCP / io_uring / GCD） |
 | `bee.filewatch` | `meta/filewatch.lua` | 文件监控 |
+| `bee.task` | `meta/task.lua` | 多线程 Lua 服务、RPC、协程和定时器。详见 `docs/task.md` 和 `test/task/` |
 | `bee.thread` | `meta/thread.lua` | 线程 |
 | `bee.channel` | `meta/channel.lua` | 线程间通信 |
 | `bee.subprocess` | `meta/subprocess.lua` | 子进程与管道 |
@@ -41,7 +45,7 @@ Lua 扩展库，为 Lua 5.4 / 5.5 提供系统级原生绑定。
 
 ## 跨模块约定
 
-- 模块都在 `bee.*` 命名空间：`local socket = require "bee.socket"`。
+- 原生模块使用 `bee.*` 名称。服务内的 Lua 模块使用 `require "socket"` 和 `require "httpc"`。
 - **三态返回值**（socket / epoll / select 等非阻塞接口）：成功 → 值；`false` → 需等待（非错误）；`nil, errmsg` → 失败/对端关闭。参数校验错误才 `error()`。
 - 句柄类对象用 to-be-closed 管理：`local fd <close> = assert(socket.create "tcp")`。
 - 子进程管道是标准 `file*`，用 `:read "a"` / `:write` / `:close`。

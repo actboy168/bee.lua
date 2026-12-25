@@ -1,3 +1,4 @@
+-- Single-VM coroutine loop shared by the two network benchmarks.
 local task = {}
 
 local MESSAGE_OK <const> = 0

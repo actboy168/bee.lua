@@ -1,0 +1,223 @@
+local task <const> = require "bee.task"
+local socket <const> = require "bee.socket"
+local async <const> = require "bee.async"
+
+local asfd <const> = assert(async.create(512))
+
+local SUCCESS <const> = async.SUCCESS
+local OP_READ <const> = async.OP_READ
+local OP_WRITE <const> = async.OP_WRITE
+local OP_ACCEPT <const> = async.OP_ACCEPT
+local OP_CONNECT <const> = async.OP_CONNECT
+
+local kRbSize <const> = 64 * 1024
+local kWbSize <const> = 64 * 1024
+
+local sockets <const> = {}
+local next_handle = 0
+
+local function register(s)
+    next_handle = next_handle + 1
+    sockets[next_handle] = s
+    return next_handle
+end
+
+local function close_fd(s)
+    asfd:cancel(s.fd)
+    s.fd:close()
+end
+
+local function close_stream(s)
+    if s.closed then
+        return
+    end
+    s.closed = true
+    if s.rb then
+        task.wakeup(s.rb)
+        -- 收到 EOF 时若仍有在途写，等 OP_WRITE 再关闭底层连接。
+        if s.wb:buffered() > 0 then
+            return
+        end
+    end
+    close_fd(s)
+end
+
+local function submit_read(s)
+    if not s.closed and s.rb:submit() == nil then
+        close_stream(s)
+    end
+end
+
+local function on_read(s, bytes)
+    if not bytes or bytes == 0 then
+        close_stream(s)
+    elseif not task.wakeup(s.rb) then
+        submit_read(s)
+    end
+end
+
+local function create_stream(newfd)
+    newfd:option("nodelay", 1)
+    newfd:option("rcvbuf", 4 * 1024 * 1024)
+    local s <const> = { fd = newfd }
+    s.rb = asfd:readbuf(newfd, kRbSize, s)
+    s.wb = asfd:writebuf(newfd, s)
+    return register(s)
+end
+
+-- OP_EVENT 只需让 wait 返回，处理完同批 I/O 后由调度器检查邮箱。
+local mailbox <const> = async.event()
+assert(asfd:associate(mailbox))
+task.set_event(mailbox)
+
+local function poll()
+    -- 等待 I/O 完成事件，最多 10ms（避免永久阻塞 worker 线程）
+    for op, udata, st, data in asfd:wait(10) do
+        if op == OP_READ then
+            on_read(udata, st == SUCCESS and data or nil)
+        elseif op == OP_WRITE then
+            if udata.closed then
+                close_fd(udata)
+            elseif st ~= SUCCESS then
+                close_stream(udata)
+            end
+            task.wakeup(udata.wb)
+        elseif op == OP_ACCEPT then
+            task.wakeup(udata, st == SUCCESS and data or nil)
+        elseif op == OP_CONNECT then
+            task.wakeup(udata, st == SUCCESS and true or nil)
+        end
+    end
+end
+
+local S <const> = {}
+
+function S.listen(protocol, host, port)
+    local fd, err = socket.create(protocol)
+    if not fd then
+        return nil, err
+    end
+    asfd:associate(fd)
+    local ok
+    ok, err = fd:bind(host, port)
+    if not ok then
+        fd:close()
+        return nil, err
+    end
+    ok, err = fd:listen()
+    if not ok then
+        fd:close()
+        return nil, err
+    end
+    if port == 0 then
+        local _, bound <const> = fd:info("socket"):value()
+        port = bound
+    end
+    return register { fd = fd, is_listener = true }, port
+end
+
+function S.connect(protocol, host, port)
+    local ep <const> = socket.endpoint("hostname", host, port)
+    if not ep then
+        return nil, string.format("resolve hostname failed: %s:%d", host, port)
+    end
+    local _, _, family <const> = ep:value()
+    if family == "inet6" then
+        if protocol == "tcp" then
+            protocol = "tcp6"
+        elseif protocol == "udp" then
+            protocol = "udp6"
+        end
+    end
+    local fd, err = socket.create(protocol)
+    if not fd then
+        return nil, err
+    end
+    asfd:associate(fd)
+    local wait_token <const> = {}
+    local ok <const>, cerr <const> = asfd:submit_connect(fd, ep, wait_token)
+    if not ok then
+        fd:close()
+        return nil, cerr
+    end
+    task.idle_handler(poll)
+    local result <const> = task.wait(wait_token)
+    if not result then
+        fd:close()
+        return nil, "connect failed"
+    end
+    return create_stream(fd)
+end
+
+function S.accept(h)
+    local s <const> = assert(sockets[h], "Invalid fd.")
+    assert(s.is_listener, "Not a listener.")
+    local wait_token <const> = {}
+    local submitted <const>, err <const> = asfd:submit_accept(s.fd, wait_token)
+    if not submitted then
+        return nil, err
+    end
+    task.idle_handler(poll)
+    local newfd <const> = task.wait(wait_token)
+    if not newfd then
+        return nil, "accept failed"
+    end
+    local ok <const>, err <const> = newfd:status()
+    if not ok then
+        newfd:close()
+        return nil, err
+    end
+    return create_stream(newfd)
+end
+
+function S.write(h, data)
+    local s <const> = assert(sockets[h], "Invalid fd.")
+    if s.closed or not s.wb then
+        return
+    end
+    local wb <const> = s.wb
+    local buffered <const> = wb:buffered()
+    -- 下一块留在本次 RPC 中。上一批排空后即可提交，无需再往返业务服务。
+    if buffered > 0 and buffered + #data > kWbSize then
+        task.wait(wb)
+        if s.closed then
+            return
+        end
+    end
+    wb:write(data)
+    local ok <const>, err <const> = wb:submit()
+    if ok == nil then
+        wb:close()
+        close_stream(s)
+        return nil, err
+    end
+    return true
+end
+
+function S.read(h)
+    local s <const> = assert(sockets[h], "Invalid fd.")
+    local rb <const> = assert(s.rb, "Read not allowed.")
+    while true do
+        local data <const> = rb:read()
+        -- 业务服务消费这一批时，下一批可以继续填充环形缓冲区。
+        submit_read(s)
+        if data or s.closed then
+            return data
+        end
+        task.wait(rb)
+    end
+end
+
+function S.close(h)
+    local s <const> = sockets[h]
+    if not s then
+        return
+    end
+    sockets[h] = nil
+    while s.wb and s.wb:buffered() > 0 do
+        task.wait(s.wb)
+    end
+    close_stream(s)
+end
+
+return S
