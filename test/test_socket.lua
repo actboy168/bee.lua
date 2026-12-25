@@ -206,6 +206,72 @@ function test_socket:test_pair()
     server:close()
 end
 
+if require("bee.platform").os == "windows" then
+    function test_socket:test_pair_concurrent()
+        local subprocess = require "bee.subprocess"
+        local shell = require "shell"
+        local dir = fs.current_path() / ("pair-"..subprocess.get_id())
+        fs.remove_all(dir)
+        lt.assertEquals(fs.create_directory(dir), true)
+        local path = (dir / "bee1.tmp"):string()
+        local marker = assert(io.open(path, "wb"))
+        marker:write "keep"
+        marker:close()
+
+        local processes = {}
+        for i = 1, 4 do
+            processes[i] = shell:runlua([[
+                local subprocess = require "bee.subprocess"
+                local socket = require "bee.socket"
+                local select = require "bee.select"
+                local stale_path = os.getenv("TMP") .. "/bee" .. string.format("%x", subprocess.get_id()) .. ".0.tmp"
+                local stale = assert(io.open(stale_path, "wb"))
+                stale:write "stale"
+                stale:close()
+                local poll <close> = select.create()
+                local tag = assert(io.read(1))
+                for _ = 1, 16 do
+                    local a, b = assert(socket.pair())
+                    poll:event_add(a, select.SELECT_READ)
+                    assert(b:send(tag) == 1)
+                    poll:wait(1000)
+                    assert(a:recv(1) == tag)
+                    poll:event_del(a)
+                    a:close()
+                    b:close()
+                end
+                local check = assert(io.open(stale_path, "rb"))
+                assert(check:read "a" == "stale")
+                check:close()
+                assert(os.remove(stale_path))
+            ]], { stdin = true, env = { TMP = dir:string(), TEMP = dir:string() } })
+        end
+        for i, process in ipairs(processes) do
+            process.stdin:write(tostring(i))
+            process.stdin:close()
+        end
+        local results = {}
+        local time = require "bee.time"
+        local deadline = time.monotonic() + 5000
+        for i, process in ipairs(processes) do
+            subprocess.select({ process }, math.max(0, deadline - time.monotonic()))
+            if process:is_running() then
+                process:kill()
+            end
+            results[i] = process:wait()
+            process:detach()
+        end
+
+        local file = io.open(path, "rb")
+        local content = file and file:read "a"
+        if file then file:close() end
+        local removed = fs.remove_all(dir)
+        lt.assertEquals(results, { 0, 0, 0, 0 })
+        lt.assertEquals(content, "keep")
+        lt.assertEquals(removed, 2)
+    end
+end
+
 function test_socket:test_sendv()
     local server, client = assert(socket.pair())
     -- 多个分片拼合后等于预期数据

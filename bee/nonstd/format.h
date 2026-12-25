@@ -40,5 +40,6 @@
 namespace std {
     using ::fmt::format;
     using ::fmt::format_string;
+    using ::fmt::format_to_n;
 }
 #endif
