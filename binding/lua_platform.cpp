@@ -1,4 +1,5 @@
 #include <bee/lua/module.h>
+#include <bee/thread/simplethread.h>
 #include <bee/version.h>
 
 #define BEE_STRINGIZE(_x) BEE_STRINGIZE_(_x)
@@ -119,6 +120,9 @@ namespace bee::lua_platform {
         lua_pushstring(L, "unknown");
 #endif
         lua_setfield(L, -2, "Arch");
+
+        lua_pushinteger(L, bee::thread_cpu_count());
+        lua_setfield(L, -2, "cpu_count");
 
 #if defined(NDEBUG)
         lua_pushboolean(L, 0);

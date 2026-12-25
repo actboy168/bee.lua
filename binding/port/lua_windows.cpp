@@ -4,6 +4,7 @@
 #include <bee/lua/file.h>
 #include <bee/lua/module.h>
 #include <bee/lua/path_check.h>
+#include <bee/win/console.h>
 #include <bee/win/file_holders.h>
 #include <bee/win/unicode.h>
 #include <bee/win/wtf8.h>
@@ -58,12 +59,11 @@ namespace bee::lua_windows {
             return lua::return_error(L, "invalid UTF-8 in msg");
         }
         HANDLE handle = (HANDLE)_get_osfhandle(_fileno(p->f));
-        DWORD written = 0;
-        BOOL ok       = WriteConsoleW(handle, (void*)msg->c_str(), (DWORD)msg->size(), &written, NULL);
-        if (!ok) {
+        size_t written;
+        if (!win::write_console(handle, *msg, written)) {
             return lua::return_sys_error(L, "write_console");
         }
-        lua_pushinteger(L, written);
+        lua_pushinteger(L, static_cast<lua_Integer>(written));
         return 1;
     }
 

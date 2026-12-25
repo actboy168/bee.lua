@@ -11,6 +11,13 @@
 #    include "bee_lua55.h"
 #    include "lauxlib.h"
 
+// Embedders can supply a lua_Alloc function with C linkage at build time.
+#    if defined(BEE_LUA_ALLOC)
+extern void *BEE_LUA_ALLOC(void *ud, void *ptr, size_t osize, size_t nsize);
+#    else
+#        define BEE_LUA_ALLOC luaL_alloc
+#    endif
+
 static int panic(lua_State *L) {
     const char *msg = (lua_type(L, -1) == LUA_TSTRING)
                           ? lua_tostring(L, -1)
@@ -58,7 +65,7 @@ static void warnfon(void *ud, const char *message, int tocont) {
 }
 
 struct lua_State *bee_lua_newstate() {
-    lua_State* L = lua_newstate(luaL_alloc, NULL, *(unsigned int*)"Lua\0Lua\0");
+    lua_State* L = lua_newstate(BEE_LUA_ALLOC, NULL, *(unsigned int*)"Lua\0Lua\0");
     if (L) {
         lua_atpanic(L, &panic);
         lua_setwarnf(L, warnfon, L);

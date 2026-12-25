@@ -1,6 +1,5 @@
 #include <bee/async/async.h>
-
-#include <mutex>
+#include <bee/thread/lock.h>
 
 #if defined(__linux__)
 #    include <bee/async/async_epoll_linux.h>
@@ -25,7 +24,7 @@ namespace bee::async {
     bool event::set() noexcept {
         // Keep the loop alive through the post. Cancellation takes the same
         // lock before it can detach the source and release the OS handle.
-        std::lock_guard<spinlock> guard(m_guard);
+        const bee::lock_guard guard(m_guard);
         if (m_pending.exchange(true, std::memory_order_acq_rel)) return true;
         auto* owner = m_owner.load(std::memory_order_relaxed);
         if (!owner || owner->post_event(m_key)) return true;
@@ -34,7 +33,7 @@ namespace bee::async {
     }
 
     bool async::associate(event& ev, uint64_t request_id) {
-        std::lock_guard<spinlock> guard(ev.m_guard);
+        const bee::lock_guard guard(ev.m_guard);
         if (ev.associated() || m_next_key == UINTPTR_MAX) return false;
         // Packets already queued by the OS may outlive an association.
         // Backends with descriptor-based readiness can use the fd as key.
@@ -60,7 +59,7 @@ namespace bee::async {
     }
 
     void async::cancel(event& ev) noexcept {
-        std::lock_guard<spinlock> guard(ev.m_guard);
+        const bee::lock_guard guard(ev.m_guard);
         if (ev.m_owner.load(std::memory_order_relaxed) != this) return;
         m_events.erase(ev.m_key);
         unregister_event(ev.m_key);
@@ -69,7 +68,7 @@ namespace bee::async {
 
     void async::close_events() noexcept {
         for (auto [key, r] : m_events) {
-            std::lock_guard<spinlock> guard(r.source->m_guard);
+            const bee::lock_guard guard(r.source->m_guard);
             unregister_event(key);
             r.source->m_owner.store(nullptr, std::memory_order_relaxed);
         }

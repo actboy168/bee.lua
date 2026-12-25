@@ -2,14 +2,15 @@
 #include <3rd/lua-seri/lua-seri.h>
 #include <bee/lua/binding.h>
 #include <bee/lua/error.h>
-#include <bee/lua/module.h>
+#include <bee/lua/state.h>
+#include <bee/thread/lock.h>
 #include <bee/thread/setname.h>
 #include <bee/thread/simplethread.h>
 #include <bee/thread/spinlock.h>
 
 #include <atomic>
+#include <cerrno>
 #include <memory>
-#include <mutex>
 #include <queue>
 #include <string>
 
@@ -27,11 +28,11 @@ namespace bee::lua_thread {
     public:
         void push(lua_State* L, int idx) noexcept {
             std::string data(errmsg(L, idx));
-            std::unique_lock<spinlock> _(mutex);
+            const bee::lock_guard guard(mutex);
             queue.push(data);
         }
         int pop(lua_State* L) noexcept {
-            std::unique_lock<spinlock> _(mutex);
+            const bee::lock_guard guard(mutex);
             if (queue.empty()) {
                 return 0;
             }
@@ -67,18 +68,10 @@ namespace bee::lua_thread {
     }
 
     static int thread_luamain(lua_State* L) {
-        lua_pushboolean(L, 1);
-        lua_setfield(L, LUA_REGISTRYINDEX, "LUA_NOENV");
-#if LUA_VERSION_NUM >= 505
-        luaL_openselectedlibs(L, ~0, 0);
-#else
-        luaL_openlibs(L);
-#endif
         thread_args* args = lua::tolightud<thread_args*>(L, 1);
         lua_pushinteger(L, args->id);
         lua_rawsetp(L, LUA_REGISTRYINDEX, &THREADID);
-        lua::preload_module(L);
-        lua_gc(L, LUA_GCGEN, 0, 0);
+        lua::init_state(L);
         if (luaL_loadbuffer(L, args->source.data(), args->source.size(), args->source.c_str()) != LUA_OK) {
             free(args->params);
             delete args;
@@ -114,9 +107,10 @@ namespace bee::lua_thread {
         thread_args* args    = new thread_args { std::string { source.data(), source.size() }, id, params };
         thread_handle handle = thread_create(thread_main, args);
         if (!handle) {
+            const int err = errno;
             free(params);
             delete args;
-            lua::push_sys_error(L, "thread_create");
+            lua::push_crt_error(L, "thread_create", err);
             return lua_error(L);
         }
         lua_pushlightuserdata(L, handle);

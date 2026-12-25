@@ -1,14 +1,17 @@
 #include <Windows.h>
 #include <bee/thread/simplethread.h>
+#include <bee/win/waitable_timer.h>
 #include <process.h>
 
+#include <cerrno>
 #include <new>
 
-#ifndef CREATE_WAITABLE_TIMER_HIGH_RESOLUTION
-#    define CREATE_WAITABLE_TIMER_HIGH_RESOLUTION 0x2
-#endif
-
 namespace bee {
+    int thread_cpu_count() noexcept {
+        const DWORD count = GetActiveProcessorCount(ALL_PROCESSOR_GROUPS);
+        return count > 0 ? static_cast<int>(count) : 1;
+    }
+
     struct simplethread {
         thread_func func;
         void* ud;
@@ -26,13 +29,16 @@ namespace bee {
     thread_handle thread_create(thread_func func, void* ud) noexcept {
         simplethread* thread = new (std::nothrow) simplethread;
         if (!thread) {
+            errno = ENOMEM;
             return 0;
         }
         thread->func = func;
         thread->ud   = ud;
         auto handle  = _beginthreadex(NULL, 0, thread_function, (LPVOID)thread, 0, NULL);
         if (handle == 0) {
+            const int err = errno ? errno : EAGAIN;
             delete thread;
+            errno = err;
             return 0;
         }
         return (thread_handle)handle;
@@ -46,48 +52,27 @@ namespace bee {
 
     extern "C" NTSTATUS NTAPI NtSetTimerResolution(ULONG RequestedResolution, BOOLEAN Set, PULONG ActualResolution);
 
-    static bool is_support_hrtimer() noexcept {
-        HANDLE timer = CreateWaitableTimerExW(NULL, NULL, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
-        if (timer == NULL) {
-            return false;
-        } else {
-            CloseHandle(timer);
-            // supported in Windows 10 1803+
-            return true;
-        }
-    }
-    static bool support_hrtimer = is_support_hrtimer();
-
-    static void hrtimer_start() noexcept {
-        if (!support_hrtimer) {
-            ULONG actual_res = 0;
-            NtSetTimerResolution(10000, TRUE, &actual_res);
-        }
-    }
-
-    static void hrtimer_end() noexcept {
-        if (!support_hrtimer) {
-            ULONG actual_res = 0;
-            NtSetTimerResolution(10000, FALSE, &actual_res);
-        }
-    }
-
     void thread_sleep(int msec) noexcept {
         if (msec < 0) {
             return;
         }
-        HANDLE timer = CreateWaitableTimerExW(NULL, NULL, support_hrtimer ? CREATE_WAITABLE_TIMER_HIGH_RESOLUTION : 0, TIMER_ALL_ACCESS);
+        bool high_resolution;
+        HANDLE timer = win::create_waitable_timer(&high_resolution);
         if (!timer) {
+            Sleep(static_cast<DWORD>(msec));
             return;
         }
-        hrtimer_start();
-        LARGE_INTEGER time;
-        time.QuadPart = -(msec * 10000);
-        if (SetWaitableTimer(timer, &time, 0, NULL, NULL, 0)) {
+        ULONG actual_res = 0;
+        if (!high_resolution)
+            NtSetTimerResolution(10000, TRUE, &actual_res);
+        if (win::arm_waitable_timer(timer, msec)) {
             WaitForSingleObject(timer, INFINITE);
+        } else {
+            Sleep(static_cast<DWORD>(msec));
         }
         CloseHandle(timer);
-        hrtimer_end();
+        if (!high_resolution)
+            NtSetTimerResolution(10000, FALSE, &actual_res);
     }
 
     void thread_yield() noexcept {

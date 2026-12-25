@@ -9,6 +9,7 @@
 ---@field CRTVersion string C运行时库版本字符串
 ---@field Arch "arm64"|"x86"|"x86_64"|"arm"|"riscv"|"wasm32"|"wasm64"|"mips64el"|"loongarch64"|"ppc64"|"ppc"|"unknown" 架构
 ---@field DEBUG boolean 是否为调试构建
+---@field cpu_count integer 在线逻辑 CPU 数量，查询失败时为 1
 ---@field os_version bee.platform.os_version 操作系统版本信息
 local platform = {}
 

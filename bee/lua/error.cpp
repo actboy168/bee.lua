@@ -75,6 +75,9 @@ namespace bee::lua {
     static void push_error(lua_State* L, std::string_view msg, std::string_view name, const std::error_category& cat, int val) {
         lua_pushfstring(L, "%s: (%s:%d)%s", msg.data(), name.data(), val, cat.message(val).c_str());
     }
+    void push_crt_error(lua_State* L, std::string_view msg, int err) {
+        push_error(L, msg, "crt", std::generic_category(), err);
+    }
     void push_sys_error(lua_State* L, std::string_view msg, int err) {
         push_error(L, msg, "sys", sys_category(), err);
     }
@@ -91,7 +94,7 @@ namespace bee::lua {
     }
     int return_crt_error(lua_State* L, std::string_view msg) {
         lua_pushnil(L);
-        push_error(L, msg, "crt", std::generic_category(), errno);
+        push_crt_error(L, msg, errno);
         return 2;
     }
     int return_sys_error(lua_State* L, std::string_view msg) {

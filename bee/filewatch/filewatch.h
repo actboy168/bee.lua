@@ -10,7 +10,7 @@
 #elif defined(__APPLE__)
 #    include <CoreServices/CoreServices.h>
 
-#    include <mutex>
+#    include <bee/thread/mutex.h>
 #    include <set>
 #elif defined(__linux__) || defined(__FreeBSD__) || defined(__NetBSD__) || defined(__OpenBSD__)
 #    include <map>
@@ -74,7 +74,7 @@ namespace bee::filewatch {
 #if defined(_WIN32)
         std::list<task> m_tasks;
 #elif defined(__APPLE__)
-        std::mutex m_mutex;
+        bee::mutex m_mutex;
         std::set<std::string> m_paths;
         FSEventStreamRef m_stream;
         dispatch_queue_t m_fsevent_queue;

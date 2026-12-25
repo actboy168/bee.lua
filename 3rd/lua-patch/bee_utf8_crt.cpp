@@ -3,10 +3,11 @@
 #        define _CRT_SECURE_NO_WARNINGS
 #    endif
 
-#    include "bee_utf8_crt.h"
+#    include <3rd/lua-patch/bee_utf8_crt.h>
 
 #    include <Windows.h>
 #    include <bee/utility/dynarray.h>
+#    include <bee/win/console.h>
 #    include <bee/win/cwtf8.h>
 #    include <errno.h>
 #    include <io.h>
@@ -241,7 +242,8 @@ static void ConsoleWrite(FILE* stream, std::string_view str) {
     HANDLE handle = (HANDLE)_get_osfhandle(_fileno(stream));
     if (FILE_TYPE_CHAR == GetFileType(handle)) {
         if (auto r = u2w(str); r && !r->empty()) {
-            if (WriteConsoleW(handle, r->data(), (DWORD)r->size(), NULL, NULL)) {
+            size_t written;
+            if (bee::win::write_console(handle, *r, written) || written != 0) {
                 return;
             }
         }
@@ -255,14 +257,7 @@ void utf8_ConsoleWrite(const char* str, size_t len) {
 }
 
 void utf8_ConsoleNewLine() {
-    HANDLE handle = (HANDLE)_get_osfhandle(_fileno(stdout));
-    if (FILE_TYPE_CHAR == GetFileType(handle)) {
-        if (WriteConsoleW(handle, L"\n", 1, NULL, NULL)) {
-            return;
-        }
-    }
-    fwrite("\n", sizeof(char), 1, stdout);
-    fflush(stdout);
+    ConsoleWrite(stdout, "\n");
 }
 
 void utf8_ConsoleError(const char* fmt, const char* param) {

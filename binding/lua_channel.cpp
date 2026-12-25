@@ -5,11 +5,11 @@
 #include <bee/lua/udata.h>
 #include <bee/net/event.h>
 #include <bee/net/socket.h>
+#include <bee/thread/lock.h>
 #include <bee/thread/spinlock.h>
 
 #include <map>
 #include <memory>
-#include <mutex>
 #include <queue>
 #include <string>
 
@@ -28,12 +28,12 @@ namespace bee::lua_channel {
             return ev.fd();
         }
         void push(void* data) noexcept {
-            std::unique_lock<spinlock> lk(mutex);
+            const bee::lock_guard guard(mutex);
             queue.push(data);
             ev.set();
         }
         void* pop() noexcept {
-            std::unique_lock<spinlock> lk(mutex);
+            const bee::lock_guard guard(mutex);
             if (queue.empty()) {
                 ev.clear();
                 return nullptr;
@@ -46,7 +46,7 @@ namespace bee::lua_channel {
             return data;
         }
         void clear() noexcept {
-            std::unique_lock<spinlock> lk(mutex);
+            const bee::lock_guard guard(mutex);
             free_messages();
             ev.clear();
         }
@@ -67,7 +67,7 @@ namespace bee::lua_channel {
     class channelmgr {
     public:
         channel::box create(std::string_view name) noexcept {
-            std::unique_lock<spinlock> lk(mutex);
+            const bee::lock_guard guard(mutex);
             channel* c = new channel;
             if (!c->init()) {
                 delete c;
@@ -81,7 +81,7 @@ namespace bee::lua_channel {
             return r->second;
         }
         void destroy(std::string_view name) noexcept {
-            std::unique_lock<spinlock> lk(mutex);
+            const bee::lock_guard guard(mutex);
             std::string namestr { name.data(), name.size() };
             auto it = channels.find(namestr);
             if (it != channels.end()) {
@@ -90,7 +90,7 @@ namespace bee::lua_channel {
             }
         }
         channel::box query(std::string_view name) noexcept {
-            std::unique_lock<spinlock> lk(mutex);
+            const bee::lock_guard guard(mutex);
             std::string namestr { name.data(), name.size() };
             auto it = channels.find(namestr);
             if (it != channels.end()) {

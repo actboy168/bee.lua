@@ -3,12 +3,30 @@
 #include <pthread.h>
 #include <sched.h>
 #include <time.h>
+#include <unistd.h>
+#if defined(__APPLE__)
+#    include <sys/sysctl.h>
+#endif
 
 #include <cassert>
 #include <cstdlib>
 #include <new>
 
 namespace bee {
+    int thread_cpu_count() noexcept {
+#if defined(__APPLE__)
+        int count   = 0;
+        size_t size = sizeof(count);
+        if (sysctlbyname("hw.logicalcpu", &count, &size, nullptr, 0) == 0 && count > 0)
+            return count;
+        size = sizeof(count);
+        if (sysctlbyname("hw.ncpu", &count, &size, nullptr, 0) == 0 && count > 0)
+            return count;
+#endif
+        const long n = sysconf(_SC_NPROCESSORS_ONLN);
+        return n > 0 ? static_cast<int>(n) : 1;
+    }
+
     struct simplethread {
         thread_func func;
         void* ud;
@@ -25,6 +43,7 @@ namespace bee {
     thread_handle thread_create(thread_func func, void* ud) noexcept {
         simplethread* thread = new (std::nothrow) simplethread;
         if (!thread) {
+            errno = ENOMEM;
             return 0;
         }
         thread->func = func;
@@ -33,6 +52,7 @@ namespace bee {
         int ret = pthread_create(&id, NULL, thread_function, thread);
         if (ret != 0) {
             delete thread;
+            errno = ret;
             return 0;
         }
         return (thread_handle)id;

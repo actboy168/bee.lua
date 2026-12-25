@@ -13,10 +13,10 @@
 
 #include <lua.hpp>
 #include <string_view>
-#include <bee/lua/module.h>
+#include <bee/lua/state.h>
 
-#include "3rd/lua-patch/bee_lua55.h"
-#include "3rd/lua-patch/bee_newstate.h"
+#include <3rd/lua-patch/bee_lua55.h>
+#include <3rd/lua-patch/bee_newstate.h>
 
 #if !defined(ENABLE_VIRTUAL_TERMINAL_PROCESSING)
 #    define ENABLE_VIRTUAL_TERMINAL_PROCESSING 0x0004
@@ -190,13 +190,9 @@ static int handle_script(lua_State *L) {
 static int pmain(lua_State *L) {
     int argc    = (int)lua_tointeger(L, 1);
     char **argv = (char **)lua_touserdata(L, 2);
-    luaL_checkversion(L); /* check that interpreter has correct version */
     if (argv[0] && argv[0][0]) progname = argv[0];
-    lua_pushboolean(L, 1); /* signal for libraries to ignore env. vars. */
-    lua_setfield(L, LUA_REGISTRYINDEX, "LUA_NOENV");
-    luaL_openlibs(L);              /* open standard libraries */
+    bee::lua::init_state(L);
     createargtable(L, argv, argc); /* create table 'arg' */
-    lua_gc(L, LUA_GCGEN, 0, 0);    /* GC in generational mode */
     if (handle_script(L) != LUA_OK)
         return 0;
     lua_pushboolean(L, 1); /* signal no errors */
@@ -205,14 +201,14 @@ static int pmain(lua_State *L) {
 
 #if defined(_WIN32)
 extern "C" {
-#    include "3rd/lua-patch/bee_utf8_main.c"
+#    include <3rd/lua-patch/bee_utf8_main.c>
 }
 extern "C" int utf8_main(int argc, char **argv) {
 #else
 int main(int argc, char **argv) {
 #endif
     int status, result;
-    lua_State *L = bee_lua_newstate(); /* create state */
+    lua_State *L = bee_lua_newstate();
     if (L == NULL) {
         l_message(argv[0], "cannot create state: not enough memory");
         return EXIT_FAILURE;

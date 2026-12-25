@@ -1,5 +1,9 @@
 #include <bee/filewatch/filewatch.h>
 #include <bee/nonstd/unreachable.h>
+#include <bee/thread/lock.h>
+
+#include <cstring>
+#include <memory>
 
 namespace bee::filewatch {
     static void event_cb(ConstFSEventStreamRef streamRef, void* info, size_t numEvents, void* eventPaths, const FSEventStreamEventFlags eventFlags[], const FSEventStreamEventId eventIds[]) noexcept {
@@ -105,7 +109,7 @@ namespace bee::filewatch {
     }
 
     void watch::event_update(const char* paths[], const FSEventStreamEventFlags flags[], size_t n) noexcept {
-        std::unique_lock<std::mutex> lock(m_mutex);
+        const bee::lock_guard guard(m_mutex);
         for (size_t i = 0; i < n; ++i) {
             const char* path = paths[i];
             if (!m_recursive && path[0] != '\0' && strchr(path + 1, '/') != NULL) {
@@ -120,7 +124,7 @@ namespace bee::filewatch {
     }
 
     std::optional<notify> watch::select() noexcept {
-        std::unique_lock<std::mutex> lock(m_mutex);
+        const bee::lock_guard guard(m_mutex);
         if (m_notify.empty()) {
             return std::nullopt;
         }
