@@ -211,6 +211,7 @@ if require("bee.platform").os == "windows" then
         local subprocess = require "bee.subprocess"
         local shell = require "shell"
         local dir = fs.current_path() / ("pair-"..subprocess.get_id())
+        fs.remove_all(dir)
         lt.assertEquals(fs.create_directory(dir), true)
         local path = (dir / "bee1.tmp"):string()
         local marker = assert(io.open(path, "wb"))
@@ -220,8 +221,13 @@ if require("bee.platform").os == "windows" then
         local processes = {}
         for i = 1, 4 do
             processes[i] = shell:runlua([[
+                local subprocess = require "bee.subprocess"
                 local socket = require "bee.socket"
                 local select = require "bee.select"
+                local stale_path = os.getenv("TMP") .. "/bee" .. string.format("%x", subprocess.get_id()) .. ".0.tmp"
+                local stale = assert(io.open(stale_path, "wb"))
+                stale:write "stale"
+                stale:close()
                 local poll <close> = select.create()
                 local tag = assert(io.read(1))
                 for _ = 1, 16 do
@@ -234,6 +240,10 @@ if require("bee.platform").os == "windows" then
                     a:close()
                     b:close()
                 end
+                local check = assert(io.open(stale_path, "rb"))
+                assert(check:read "a" == "stale")
+                check:close()
+                assert(os.remove(stale_path))
             ]], { stdin = true, env = { TMP = dir:string(), TEMP = dir:string() } })
         end
         for i, process in ipairs(processes) do
