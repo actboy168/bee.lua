@@ -480,9 +480,11 @@ function test_socket:test_udp()
     local a_ep = a_fd:info "socket"
     local b_ep = b_fd:info "socket"
     for _, MSG in ipairs { "", "123" } do
+        while b_fd:recvfrom() do end
         local received = false
         for _ = 1, 100 do
             lt.assertEquals(a_fd:sendto(MSG, b_ep), #MSG)
+            simple_select(b_fd, "r")
             local r, r_ep = b_fd:recvfrom()
             if r == MSG then
                 lt.assertEquals(a_ep, r_ep)

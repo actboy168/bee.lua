@@ -264,9 +264,9 @@ function m.test_tcp_write_read()
     local sfd <close> = SimpleServer(as, "tcp", "127.0.0.1", 0)
     local cfd <close> = SimpleClient(as, "tcp", sfd:info "socket")
     local newfd = wait_accept(as, sfd)
-    local wb = assert(async.writebuf(64 * 1024))
+    local wb = as:writebuf(cfd, "write_token")
     wb:write("hello")
-    lt.assertEquals(as:submit_write(wb, cfd, "write_token"), true)
+    lt.assertEquals(wb:submit(), true)
     local op, token, status, bytes = wait_completion(as)
     lt.assertEquals(op, async.OP_WRITE)
     lt.assertEquals(token, "write_token")
@@ -275,8 +275,8 @@ function m.test_tcp_write_read()
 
     -- 提交流式读操作，token 为 table
     local read_token = { id = 42 }
-    local rb = assert(async.readbuf(64))
-    lt.assertEquals(as:submit_read(rb, newfd, read_token), true)
+    local rb = as:readbuf(newfd, 64, read_token)
+    lt.assertEquals(rb:submit(), true)
     op, token, status, bytes = wait_completion(as)
     lt.assertEquals(op, async.OP_READ)
     lt.assertEquals(token, read_token)
@@ -410,9 +410,9 @@ function m.test_read_closed()
     cfd:close()
 
     -- 在服务端提交读操作应该收到 close 状态
-    local rb = assert(async.readbuf(64))
     local read_token = { op = "read_closed" }
-    lt.assertEquals(as:submit_read(rb, newfd, read_token), true)
+    local rb = as:readbuf(newfd, 64, read_token)
+    lt.assertEquals(rb:submit(), true)
     local _, token, status = wait_completion(as)
     lt.assertEquals(token, read_token)
     lt.assertEquals(status, CLOSE)
@@ -437,9 +437,9 @@ function m.test_multiple_requests()
     -- 提交多个写操作，token 为数字
     local wbs = {}
     for i = 1, 3 do
-        wbs[i] = assert(async.writebuf(64 * 1024))
+        wbs[i] = as:writebuf(clients[i], i)
         wbs[i]:write("msg"..i)
-        lt.assertEquals(as:submit_write(wbs[i], clients[i], i), true)
+        lt.assertEquals(wbs[i]:submit(), true)
     end
 
     -- 收集所有完成事件
@@ -466,34 +466,148 @@ end
 
 --- 测试 readbuf 创建和 ring buffer 基本操作
 function m.test_readbuf()
-    -- 无效参数
-    lt.assertErrorMsgEquals("bufsize must be positive", async.readbuf, 0)
-    lt.assertErrorMsgEquals("bufsize must be positive", async.readbuf, -1)
+    local as <close> = assert(async.create())
+    local fd <close> = assert(socket.create "tcp")
+    lt.assertErrorMsgEquals("bufsize must be positive", as.readbuf, as, fd, 0, nil)
+    lt.assertErrorMsgEquals("bufsize must be positive", as.readbuf, as, fd, -1, nil)
 
-    local rb = assert(async.readbuf(64))
+    local rb = as:readbuf(fd, 64, nil)
     lt.assertIsUserdata(rb)
 
     -- 空 ring buffer：read 返回 nil
     lt.assertEquals(rb:read(1), nil)
     lt.assertEquals(rb:read(), nil)
+    fd:close()
+    lt.assertFailed("socket is closed", rb:submit())
 end
 
---- 测试 submit_read + rb:read 流式接收
+function m.test_buffer_submit()
+    local as <close> = assert(async.create())
+    local listener <close> = SimpleServer(as, "tcp", "127.0.0.1", 0)
+    local client <close> = SimpleClient(as, "tcp", listener:info "socket")
+    local peer <close> = wait_accept(as, listener)
+    local rb = as:readbuf(peer, 16, false)
+    local wb = as:writebuf(client, nil)
+    lt.assertEquals(rb:submit(), true)
+    lt.assertEquals(rb:submit(), false)
+    lt.assertEquals(wb:submit(), false)
+    lt.assertEquals(wb:write("abc"), 3)
+    lt.assertEquals(wb:submit(), true)
+    -- 在第一次提交后追加的数据也要写完，只产生一次 OP_WRITE。
+    lt.assertEquals(wb:write("def"), 6)
+    lt.assertEquals(wb:submit(), false)
+    lt.assertErrorMsgEquals("write is in progress", wb.close, wb)
+
+    local received, drained = 0, false
+    while received < 6 or not drained do
+        -- 每次只取一个完成通知，同批剩余通知应可继续获取。
+        local op, token, st, bytes = wait_completion(as)
+        assert(st == SUCCESS)
+        if op == async.OP_READ then
+            assert(token == false and bytes > 0)
+            received = received + bytes
+            if received < 6 then assert(rb:submit()) end
+        else
+            assert(op == async.OP_WRITE and token == nil and not drained)
+            assert(bytes == 0 and wb:buffered() == 0)
+            drained = true
+        end
+    end
+    lt.assertEquals(rb:read(), "abcdef")
+    assert(as:poll()() == nil)
+end
+
+function m.test_buffer_gc()
+    local as <close> = assert(async.create())
+    local listener <close> = SimpleServer(as, "tcp", "127.0.0.1", 0)
+    local client <close> = SimpleClient(as, "tcp", listener:info "socket")
+    local weak = setmetatable({}, { __mode = "v" })
+    do
+        local fd = wait_accept(as, listener)
+        local s = {}
+        s.rb = as:readbuf(fd, 16, s)
+        s.wb = as:writebuf(fd, s)
+        weak[1], weak[2], weak[3], weak[4] = fd, s, s.rb, s.wb
+        assert(s.rb:submit())
+    end
+    collectgarbage "collect"
+    assert(weak[1] and weak[2] and weak[3] and weak[4])
+    assert(client:send("x"))
+    do
+        local op, s, status = wait_completion(as)
+        assert(op == async.OP_READ and status == SUCCESS and s == weak[2])
+        assert(s.rb:read() == "x")
+        s.wb:write("unsubmitted")
+        as:cancel(weak[1])
+    end
+    collectgarbage "collect"
+    collectgarbage "collect"
+    assert(next(weak) == nil)
+end
+
+function m.test_buffer_cancel()
+    local as <close> = assert(async.create())
+    local listener <close> = SimpleServer(as, "tcp", "127.0.0.1", 0)
+    local client <close> = SimpleClient(as, "tcp", listener:info "socket")
+    local peer <close> = wait_accept(as, listener)
+    local weak = setmetatable({}, { __mode = "v" })
+    do
+        local rb = as:readbuf(peer, 16, "cancel")
+        weak[1] = rb
+        assert(rb:submit())
+        as:cancel(peer)
+        peer:close()
+        client:close()
+    end
+    local op, token, status = wait_completion(as)
+    assert(op == async.OP_READ and token == "cancel")
+    assert(status == CANCEL or status == CLOSE or status == ERROR)
+    assert(as:poll()() == nil)
+    collectgarbage "collect"
+    collectgarbage "collect"
+    assert(weak[1] == nil)
+end
+
+-- Cancellation must complete without either endpoint being closed.
+function m.test_cancel_and_reuse()
+    local as <close> = assert(async.create())
+    local listener <close> = SimpleServer(as, "tcp", "127.0.0.1", 0)
+    local client <close> = SimpleClient(as, "tcp", listener:info "socket")
+    local peer <close> = wait_accept(as, listener)
+    local rb <const> = as:readbuf(peer, 16, "read")
+    for _, submitted in ipairs { false, true } do
+        assert(rb:submit())
+        if submitted then
+            assert(as:poll()() == nil)
+        end
+        as:cancel(peer)
+        local op, token, status = wait_completion(as)
+        assert(op == async.OP_READ and token == "read" and status == CANCEL)
+        assert(as:poll()() == nil)
+    end
+    assert(rb:submit())
+    assert(client:send("ok"))
+    local op, token, status = wait_completion(as)
+    assert(op == async.OP_READ and token == "read" and status == SUCCESS)
+    assert(rb:read() == "ok")
+end
+
+--- 测试 rb:submit() + rb:read 流式接收
 function m.test_stream_read()
     local as <close> = assert(async.create(64))
     local sfd <close> = SimpleServer(as, "tcp", "127.0.0.1", 0)
     local cfd <close> = SimpleClient(as, "tcp", sfd:info "socket")
     local newfd = wait_accept(as, sfd)
-    local rb = assert(async.readbuf(256))
+    local rb = as:readbuf(newfd, 256, "r1")
 
     -- 发送两段数据
-    local wb = assert(async.writebuf(64 * 1024))
+    local wb = as:writebuf(cfd, "w1")
     wb:write("helloworld")
-    lt.assertEquals(as:submit_write(wb, cfd, "w1"), true)
+    lt.assertEquals(wb:submit(), true)
     wait_completion(as)  -- write done
 
     -- 投递 stream read，token 为字符串
-    lt.assertEquals(as:submit_read(rb, newfd, "r1"), true)
+    lt.assertEquals(rb:submit(), true)
     local _, token, status, bytes = wait_completion(as)
     lt.assertEquals(token, "r1")
     lt.assertEquals(status, SUCCESS)
@@ -516,44 +630,45 @@ function m.test_readline()
     local sfd <close> = SimpleServer(as, "tcp", "127.0.0.1", 0)
     local cfd <close> = SimpleClient(as, "tcp", sfd:info "socket")
     local newfd = wait_accept(as, sfd)
-    local rb = assert(async.readbuf(256))
+    local rb = as:readbuf(newfd, 256, "recv")
+    local wb = as:writebuf(cfd, "send")
 
     local function recv()
-        lt.assertEquals(as:submit_read(rb, newfd, "recv"), true)
+        lt.assertEquals(rb:submit(), true)
         local _, _, status = wait_completion(as)
         lt.assertEquals(status, SUCCESS)
     end
 
-    local function send(data, token)
-        local w = assert(async.writebuf(64 * 1024))
-        w:write(data)
-        lt.assertEquals(as:submit_write(w, cfd, token), true)
-        wait_completion(as)
+    local function send(data)
+        wb:write(data)
+        lt.assertEquals(wb:submit(), true)
+        local op, token, status = wait_completion(as)
+        assert(op == async.OP_WRITE and token == "send" and status == SUCCESS)
     end
 
     -- 默认分隔符 \r\n
-    send("hello\r\nworld\r\n", "s1")
+    send("hello\r\nworld\r\n")
     recv()
     lt.assertEquals(rb:readline(), "hello\r\n")
     lt.assertEquals(rb:readline(), "world\r\n")
     lt.assertEquals(rb:readline(), nil)
 
     -- 自定义分隔符 \n
-    send("foo\nbar\n", "s2")
+    send("foo\nbar\n")
     recv()
     lt.assertEquals(rb:readline("\n"), "foo\n")
     lt.assertEquals(rb:readline("\n"), "bar\n")
     lt.assertEquals(rb:readline("\n"), nil)
 
     -- 多字节自定义分隔符
-    send("a|b|c|b|", "s3")
+    send("a|b|c|b|")
     recv()
     lt.assertEquals(rb:readline("|b|"), "a|b|")
     lt.assertEquals(rb:readline("|b|"), "c|b|")
     lt.assertEquals(rb:readline("|b|"), nil)
 
     -- 不完整行返回 nil，read() 仍可取出
-    send("no-sep", "s4")
+    send("no-sep")
     recv()
     lt.assertEquals(rb:readline(), nil)
     lt.assertEquals(rb:read(), "no-sep")
@@ -562,6 +677,32 @@ function m.test_readline()
 end
 
 if platform.os == "windows" then
+    function m.test_stop_pending_read()
+        for _, stop in ipairs { true, false } do
+            local as = assert(async.create())
+            local listener <close> = SimpleServer(as, "tcp", "127.0.0.1", 0)
+            local client <close> = SimpleClient(as, "tcp", listener:info "socket")
+            local peer <close> = wait_accept(as, listener)
+            local rb = as:readbuf(peer, 16, "stop")
+            assert(rb:submit())
+            if stop then
+                assert(as:stop())
+                lt.assertFailed("async is stopped", rb:submit())
+                assert(as:poll()() == nil)
+            else
+                as, rb = nil, nil
+                collectgarbage "collect"
+                collectgarbage "collect"
+            end
+            -- 停止后原 socket 仍然可用，挂起的读不能再拿走后续数据。
+            local sel <close> = select.create()
+            sel:event_add(peer, select.SELECT_READ)
+            assert(client:send("x"))
+            sel:wait(1000)
+            lt.assertEquals(peer:recv(1), "x")
+        end
+    end
+
     --- 测试 associate 和 cancel（仅 Windows）
     function m.test_associate_cancel()
         local as <close> = assert(async.create(64))
@@ -594,38 +735,36 @@ function m.test_writebuf()
     local cfd <close> = SimpleClient(as, "tcp", sfd:info "socket")
     local newfd = wait_accept(as, sfd)
 
-    -- 多段写入同一个 writebuf，单次 submit_write 发完，token 为 table
-    local wb = assert(async.writebuf(64 * 1024))
+    -- 多段写入同一个 writebuf，单次 wb:submit() 发完，token 为 table
+    local write_tok = { id = "wb_tok" }
+    local wb = as:writebuf(cfd, write_tok)
     local parts = { "hel", "lo,", " wo", "rld" }
     local expected = table.concat(parts)
     for _, s in ipairs(parts) do wb:write(s) end
-    local write_tok = { id = "wb_tok" }
-    lt.assertEquals(as:submit_write(wb, cfd, write_tok), true)
+    lt.assertEquals(wb:submit(), true)
     local _, token, status = wait_completion(as)
     lt.assertEquals(token, write_tok)
     lt.assertEquals(status, SUCCESS)
 
     -- 验证数据完整性：可能分多次收到（如 BSD/kqueue 逐段发送）
-    local rb = assert(async.readbuf(64))
+    local rb = as:readbuf(newfd, 64, "read_tok")
     local received = 0
     while received < #expected do
-        lt.assertEquals(as:submit_read(rb, newfd, "read_tok"), true)
+        lt.assertEquals(rb:submit(), true)
         local _, _, rstatus, rbytes = wait_completion(as)
         lt.assertEquals(rstatus, SUCCESS)
         received = received + rbytes
     end
     lt.assertEquals(rb:read(#expected), expected)
 
-    -- wb:buffered()
-    local wb2 = assert(async.writebuf(64 * 1024))
-    lt.assertEquals(wb2:buffered(), 0)
-    wb2:write("ping")
-    lt.assertEquals(wb2:buffered(), 4)
-
-    -- wb:write 背压：hwm=4, 写入4字节应返回 true
-    local wb3 = assert(async.writebuf(4))
-    lt.assertEquals(wb3:write("abcd"), true)   -- buffered(4) >= hwm(4)
-    lt.assertEquals(wb3:write("x"), true)       -- still >= hwm
+    lt.assertEquals(wb:buffered(), 0)
+    lt.assertEquals(wb:write("ping"), 4)
+    lt.assertEquals(wb:write(""), 4)
+    lt.assertEquals(wb:write("x"), 5)
+    lt.assertEquals(wb:buffered(), 5)
+    wb:close()
+    lt.assertEquals(wb:buffered(), 0)
+    lt.assertEquals(wb:submit(), false)
 
     newfd:close()
 end
@@ -642,10 +781,9 @@ function m.test_submit_poll()
     lt.assertEquals(as:submit_poll(newfd, poll_tok), true)
 
     -- 客户端发送数据，触发服务端 fd 可读
-    local wb = assert(async.writebuf(64 * 1024))
+    local wb = as:writebuf(cfd, "write")
     wb:write("poll_test")
-    local write_tok = "write"
-    lt.assertEquals(as:submit_write(wb, cfd, write_tok), true)
+    lt.assertEquals(wb:submit(), true)
 
     -- 收集 write 和 poll 两个 completions，顺序不确定
     local results = {}
@@ -672,9 +810,9 @@ function m.test_submit_poll()
     lt.assertEquals(poll_result.errcode, 0)
 
     -- 验证数据未被消费：仍然可以正常读取
-    local rb = assert(async.readbuf(64))
     local read_tok = "read"
-    lt.assertEquals(as:submit_read(rb, newfd, read_tok), true)
+    local rb = as:readbuf(newfd, 64, read_tok)
+    lt.assertEquals(rb:submit(), true)
     local _, token, status, bytes = wait_completion(as)
     lt.assertEquals(token, read_tok)
     lt.assertEquals(status, SUCCESS)
@@ -741,10 +879,10 @@ function m.test_close()
     -- 没有崩溃即通过
 end
 
---- 测试 submit_read：read_buf 回绕时一次提交两段
--- 场景：先收满 (cap-2) 字节使 tail 接近末尾，消费后再用 submit_read
+--- 测试 rb:submit()：read_buf 回绕时一次提交两段
+-- 场景：先收满 (cap-2) 字节使 tail 接近末尾，消费后再用 rb:submit()
 -- 此时 write_ptr 指向末尾偏移 (cap-2)，write_len=2，free_cap=cap；
--- submit_read 会构造两段 iobuf：第一段 2 字节到缓冲区末尾，
+-- rb:submit() 会构造两段 iobuf：第一段 2 字节到缓冲区末尾，
 -- 第二段 (cap-2) 字节回绕到缓冲区头部，覆盖全部空闲空间。
 function m.test_read_wraparound()
     local as <close> = assert(async.create(64))
@@ -754,8 +892,8 @@ function m.test_read_wraparound()
 
     -- cap=16，先收 14 字节（cap-2）使 tail=14
     -- 先提交读再发送，确保不与后续 send 合并到同一个 TCP segment。
-    local rb = assert(async.readbuf(16))
-    lt.assertEquals(as:submit_read(rb, newfd, "fill"), true)
+    local rb = as:readbuf(newfd, 16, "readv_tok")
+    lt.assertEquals(rb:submit(), true)
     local fill_data = string.rep("x", 14)
     cfd:send(fill_data)
     local _, _, s1, b1 = wait_completion(as)
@@ -763,7 +901,7 @@ function m.test_read_wraparound()
     -- 可能分批到达，循环直到收到全部 14 字节
     local got = b1
     while got < 14 do
-        lt.assertEquals(as:submit_read(rb, newfd, "fill"), true)
+        lt.assertEquals(rb:submit(), true)
         local _, _, s2, b2 = wait_completion(as)
         lt.assertEquals(s2, SUCCESS)
         got = got + b2
@@ -772,10 +910,10 @@ function m.test_read_wraparound()
     rb:read(14)
 
     -- 现在 tail=14, head=14，write_ptr 在偏移 14（=14 & 15），write_len=2，free_cap=16
-    -- submit_read 会用两段：[offset14..15] + [offset0..13]
-    -- 先提交读再发送，确保 submit_read 时 read_buf 处于回绕状态
+    -- rb:submit() 会用两段：[offset14..15] + [offset0..13]
+    -- 先提交读再发送，确保 rb:submit() 时 read_buf 处于回绕状态
     local payload = string.rep("A", 2) .. string.rep("B", 14)  -- 16 字节，填满两段
-    lt.assertEquals(as:submit_read(rb, newfd, "readv_tok"), true)
+    lt.assertEquals(rb:submit(), true)
     cfd:send(payload)
     local op, tok, rs, rb2 = wait_completion(as)
     lt.assertEquals(tok, "readv_tok")
@@ -787,17 +925,18 @@ function m.test_read_wraparound()
     -- 数据完整性：循环读取直到收到全部 16 字节
     local received = rb2
     while received < 16 do
-        lt.assertEquals(as:submit_read(rb, newfd, "readv_tok2"), true)
+        lt.assertEquals(rb:submit(), true)
         local _, _, rs2, rb3 = wait_completion(as)
         lt.assertEquals(rs2, SUCCESS)
         received = received + rb3
     end
+    lt.assertEquals(rb:submit(), false) -- 缓冲区已满
     lt.assertEquals(rb:read(16), payload)
 
     newfd:close()
 end
 
---- 测试 write 批量提交：多个 entry 一次 submit_write，只产生一次 completion
+--- 测试 write 批量提交：多个 entry 一次 wb:submit()，只产生一次 completion
 function m.test_write_batch()
     local as <close> = assert(async.create(64))
     local sfd <close> = SimpleServer(as, "tcp", "127.0.0.1", 0)
@@ -805,23 +944,23 @@ function m.test_write_batch()
     local newfd = wait_accept(as, sfd)
 
     -- 多个小 entry 写入同一个 writebuf，一次提交应合并为单次 OP_WRITE completion
-    local wb = assert(async.writebuf(64 * 1024))
+    local write_tok = "batch_write"
+    local wb = as:writebuf(cfd, write_tok)
     local parts = { "aaa", "bbb", "ccc", "ddd", "eee" }
     local expected = table.concat(parts)
     for _, s in ipairs(parts) do wb:write(s) end
 
-    local write_tok = "batch_write"
-    lt.assertEquals(as:submit_write(wb, cfd, write_tok), true)
+    lt.assertEquals(wb:submit(), true)
     local op, token, wstatus = wait_completion(as)
     lt.assertEquals(token, write_tok)
     lt.assertEquals(wstatus, SUCCESS)
     lt.assertEquals(op, async.OP_WRITE)
 
     -- 验证数据完整性：循环读取直到收满 #expected 字节
-    local rb = assert(async.readbuf(64))
+    local rb = as:readbuf(newfd, 64, "r")
     local received = 0
     while received < #expected do
-        lt.assertEquals(as:submit_read(rb, newfd, "r"), true)
+        lt.assertEquals(rb:submit(), true)
         local _, _, rstatus, rbytes = wait_completion(as)
         lt.assertEquals(rstatus, SUCCESS)
         received = received + rbytes

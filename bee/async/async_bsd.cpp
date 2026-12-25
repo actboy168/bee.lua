@@ -442,6 +442,11 @@ namespace bee::async {
                 struct kevent ev;
                 EV_SET(&ev, fd, op_filter((*it)->type), EV_DELETE, 0, 0, nullptr);
                 kevent(m_kqfd, &ev, 1, nullptr, 0, nullptr);
+                const auto* op = *it;
+                if (op->type == pending_op::read || op->type == pending_op::write) {
+                    const auto kind = op->type == pending_op::read ? async_op::read : async_op::write;
+                    m_sync_completions.push_back({ op->request_id, async_status::cancel, kind, 0, 0 });
+                }
                 delete *it;
                 it = m_pending_ops.erase(it);
             } else {

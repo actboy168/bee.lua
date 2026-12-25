@@ -58,7 +58,7 @@ namespace bee::lua {
     static int last_sys_error() {
         return ::GetLastError();
     }
-    static int last_net_error() {
+    int last_net_error() {
         return ::WSAGetLastError();
     }
 #else
@@ -68,7 +68,7 @@ namespace bee::lua {
     static int last_sys_error() {
         return errno;
     }
-    static int last_net_error() {
+    int last_net_error() {
         return errno;
     }
 #endif

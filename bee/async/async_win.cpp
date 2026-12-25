@@ -399,7 +399,7 @@ GUID guid_acceptex = WSAID_ACCEPTEX;
                 c.error_code = static_cast<int>(err);
             }
         } else if (err != 0) {
-            c.status     = async_status::error;
+            c.status     = err == ERROR_OPERATION_ABORTED ? async_status::cancel : async_status::error;
             c.error_code = static_cast<int>(err);
         } else if (entry.dwNumberOfBytesTransferred == 0 &&
                    ext->type != async::overlapped_ext::op_file_read &&
@@ -460,6 +460,7 @@ GUID guid_acceptex = WSAID_ACCEPTEX;
     void async::stop() {
         if (!m_iocp) return;
         close_events();
+        m_sync_completions.clear();
 
         // Drain all completion notifications so every overlapped_ext is freed.
         // After CancelIoEx the cancelled operations will complete with

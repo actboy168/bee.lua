@@ -470,6 +470,12 @@ namespace bee::async {
         if (it == m_fd_states.end()) return;
         auto& state = it->second;
         epoll_ctl(m_epfd, EPOLL_CTL_DEL, fd, nullptr);
+        if (state.read_op && state.read_op->type == pending_op::read) {
+            m_sync_completions.push_back({ state.read_op->request_id, async_status::cancel, async_op::read, 0, 0 });
+        }
+        if (state.write_op && state.write_op->type == pending_op::write) {
+            m_sync_completions.push_back({ state.write_op->request_id, async_status::cancel, async_op::write, 0, 0 });
+        }
         delete state.read_op;
         delete state.write_op;
         m_fd_states.erase(it);

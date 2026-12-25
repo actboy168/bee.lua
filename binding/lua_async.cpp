@@ -109,55 +109,41 @@ namespace bee::lua_async {
         return rb->buf;
     }
 
-    // ---- write_buf drain helpers ----
+    // A buffer keeps its loop, socket and token alive. Only submitted buffers
+    // are held by the loop, so idle buffers and their tokens can be collected.
+    enum buffer_slot { loop = 1, socket, token, strings };
+    static constexpr int pending_buffers = 3;  // uservalue of lua_async
 
-    // Submit all queued entries as a single write.  target fd and reqid must already be set.
-    // Builds iov from the current queue (honouring per-entry offsets) and submits once.
-    static bool wb_submit_all(lua_async& as, async::write_buf& wb) {
-        if (wb.empty()) return true;
-        auto iov = wb.build_iov();
-        if (!as.handle->submit_write(wb.target_fd(), iov, wb.request_id())) {
-            return false;
-        }
-        wb.begin_flight();
-        return true;
+    static net::fd_t buffer_fd(lua_State* L, int idx) {
+        lua_getiuservalue(L, idx, buffer_slot::socket);
+        const auto fd = lua_socket::checkfd(L, -1);
+        lua_pop(L, 1);
+        return fd;
     }
 
-    // Handle write completion for a write_buf-managed packed id.
-    // Returns true  → emit the Lua-visible completion.
-    // Returns false → still draining, no Lua completion yet.
-    static bool wb_on_completion(lua_State* L, lua_async& as, uint64_t packed_id, async::write_buf& wb, async::async_status status, size_t bytes) {
-        wb.end_flight();
-        int buf_r = get_buf_ref(packed_id);
-        auto unref = [L](int ref) { luaL_unref(L, LUA_REGISTRYINDEX, ref); };
-
-        if (status != async::async_status::success) {
-            wb.clear(unref);
-            unref_buf(as, buf_r);
-            return true;
-        }
-
-        if (wb.empty()) {
-            unref_buf(as, buf_r);
-            return true;
-        }
-
-        // Consume bytes_transferred from the front of the queue, honouring
-        // partial writes across multiple entries.
-        wb.consume(bytes, unref);
-
-        if (!wb.empty()) {
-            // Still data to send (partial write): resubmit all remaining entries.
-            if (!wb_submit_all(as, wb)) {
-                // resubmit 失败：释放队列中所有字符串引用，清空队列，避免资源泄漏
-                wb.clear(unref);
-                unref_buf(as, buf_r);
-                return true;
+    // The write buffer is on top. Keep the same request id until it drains.
+    static bool finish_write(lua_State* L, lua_async& as, async::io_completion& c) {
+        auto& wb = lua::toudata<async::write_buf>(L, -1);
+        lua_getiuservalue(L, -1, buffer_slot::strings);
+        auto unref = [L](int ref) { luaL_unref(L, -1, ref); };
+        if (c.status == async::async_status::success) {
+            wb.consume(c.bytes_transferred, unref);
+            if (!wb.empty()) {
+                const auto fd = buffer_fd(L, -2);
+                if (fd == net::retired_fd) {
+                    c.status = async::async_status::cancel;
+                } else if (as.handle->submit_write(fd, wb.build_iov(), c.request_id)) {
+                    return false;
+                } else {
+                    c.status     = async::async_status::error;
+                    c.error_code = lua::last_net_error();
+                }
             }
-            return false;
         }
-
-        unref_buf(as, buf_r);
+        if (c.status != async::async_status::success) wb.clear(unref);
+        lua_pop(L, 1);
+        wb.in_flight        = false;
+        c.bytes_transferred = 0;
         return true;
     }
 
@@ -178,8 +164,7 @@ namespace bee::lua_async {
     again:
         if (as.i >= as.n) return 0;
 
-        const auto& c = as.completions[as.i];
-        as.i++;
+        auto& c = as.completions[as.i++];
         if (c.op == async::async_op::event) {
             // A cancelled registration can still be in the current iterator.
             if (lua_getiuservalue(L, lua_upvalueindex(1), 2) == LUA_TNIL ||
@@ -194,54 +179,29 @@ namespace bee::lua_async {
             lua_pushinteger(L, 0);
             return 5;
         }
-        int buf_r   = get_buf_ref(c.request_id);
-        int udata_r = get_udata_ref(c.request_id);
-
-        if (c.op == async::async_op::write) {
-            async::write_buf* wb = nullptr;
-            if (buf_r) {
-                luaref_get(as.refs, L, buf_r);
-                if (lua_type(L, -1) == LUA_TUSERDATA) {
-                    void* p = luaL_testudata(L, -1, reflection::name_v<async::write_buf>.data());
-                    if (p) wb = lua::udata_align<async::write_buf>(p);
-                }
-                lua_pop(L, 1);
+        if (c.op == async::async_op::read || c.op == async::async_op::write) {
+            const int id = static_cast<int>(c.request_id);
+            lua_getiuservalue(L, lua_upvalueindex(1), pending_buffers);
+            lua_rawgeti(L, -1, id);
+            if (c.op == async::async_op::read) {
+                auto& rb = lua::toudata<async::read_buf>(L, -1);
+                rb.in_flight = false;
+                if (c.status == async::async_status::success) rb.commit(c.bytes_transferred);
+            } else if (!finish_write(L, as, c)) {
+                lua_settop(L, 0);
+                goto again;
             }
-            if (wb) {
-                async::async_status st = c.status;
-                size_t bytes           = c.bytes_transferred;
-                bool done              = wb_on_completion(L, as, c.request_id, *wb, st, bytes);
-                if (!done) goto again;
-                lua_pushinteger(L, static_cast<lua_Integer>(std::to_underlying(c.op)));
-                push_udata(L, as, udata_r);
-                lua_pushinteger(L, static_cast<lua_Integer>(std::to_underlying(st)));
-                lua_pushinteger(L, 0);
-                lua_pushinteger(L, static_cast<lua_Integer>(c.error_code));
-                return 5;
-            }
-        }
-
-        if (c.op == async::async_op::read) {
-            // read completion: commit bytes to the read_buf and report as OP_READ.
-            async::read_buf* rb = nullptr;
-            if (buf_r) {
-                luaref_get(as.refs, L, buf_r);
-                if (lua_type(L, -1) == LUA_TUSERDATA) {
-                    void* p = luaL_testudata(L, -1, reflection::name_v<async::read_buf>.data());
-                    if (p) rb = lua::udata_align<async::read_buf>(p);
-                }
-                lua_pop(L, 1);
-                luaref_unref(as.refs, buf_r);
-            }
-            if (rb && c.status == async::async_status::success) rb->commit(c.bytes_transferred);
+            luaL_unref(L, -2, id);
             lua_pushinteger(L, static_cast<lua_Integer>(std::to_underlying(c.op)));
-            push_udata(L, as, udata_r);
+            lua_getiuservalue(L, -2, buffer_slot::token);
             lua_pushinteger(L, static_cast<lua_Integer>(std::to_underlying(c.status)));
             lua_pushinteger(L, static_cast<lua_Integer>(c.bytes_transferred));
             lua_pushinteger(L, static_cast<lua_Integer>(c.error_code));
             return 5;
         }
 
+        int buf_r   = get_buf_ref(c.request_id);
+        int udata_r = get_udata_ref(c.request_id);
         lua_pushinteger(L, static_cast<lua_Integer>(std::to_underlying(c.op)));
         push_udata(L, as, udata_r);
         lua_pushinteger(L, static_cast<lua_Integer>(std::to_underlying(c.status)));
@@ -314,67 +274,6 @@ namespace bee::lua_async {
     static void pin_release(lua_async& as, uint64_t id) {
         unref_buf(as, get_buf_ref(id));
         unref_buf(as, get_udata_ref(id));
-    }
-
-    // submit_write(asfd, wb, fd, udata)
-    // Drains wb's queue. C layer submits all entries at once via write, then emits one Lua completion.
-    static int async_submit_write(lua_State* L) {
-        auto& as     = lua::checkudata<lua_async>(L, 1);
-        auto& wb     = lua::checkudata<async::write_buf>(L, 2);
-        net::fd_t fd = lua_socket::checkfd(L, 3);
-        luaL_checkany(L, 4);
-
-        if (wb.idle()) {
-            lua_pushboolean(L, 1);
-            return 1;
-        }
-
-        uint64_t id = pin(L, as, 2, 4);
-        wb.set_target(fd, id);
-
-        if (!wb_submit_all(as, wb)) {
-            pin_release(as, id);
-            return lua::return_net_error(L, "submit_write");
-        }
-        lua_pushboolean(L, 1);
-        return 1;
-    }
-
-    // submit_read(asfd, rb, fd, udata)
-    // Handles read_buf wrap-around automatically: when the free region wraps around
-    // the end of the buffer, submits two iovecs covering both segments at once.
-    // Falls back to a single-buffer read when there is no wrap-around.
-    static int async_submit_read(lua_State* L) {
-        auto& as     = lua::checkudata<lua_async>(L, 1);
-        auto& rb     = lua::checkudata<async::read_buf>(L, 2);
-        net::fd_t fd = lua_socket::checkfd(L, 3);
-        luaL_checkany(L, 4);
-
-        size_t len1 = rb.write_len();
-        if (len1 == 0) {
-            lua_pushboolean(L, 0);
-            return 1;
-        }
-
-        size_t free_space = rb.free_cap();
-        size_t len2       = (len1 < free_space) ? (free_space - len1) : 0;
-
-        // Build iovec: one segment if no wrap-around, two if wrapping.
-        net::socket::iobuf bufs[2];
-        int nbufs = 1;
-        bufs[0].set(rb.write_ptr(), len1);
-        if (len2 > 0) {
-            bufs[1].set(rb.wrap_ptr(), len2);
-            nbufs = 2;
-        }
-
-        uint64_t id = pin(L, as, 2, 4);
-        if (!as.handle->submit_read(fd, span<const net::socket::iobuf>(bufs, nbufs), id)) {
-            pin_release(as, id);
-            return lua::return_net_error(L, "submit_read");
-        }
-        lua_pushboolean(L, 1);
-        return 1;
     }
 
     static int async_submit_accept(lua_State* L) {
@@ -476,8 +375,10 @@ namespace bee::lua_async {
 
     static int async_poll(lua_State* L) {
         auto& as = lua::checkudata<lua_async>(L, 1);
-        as.i     = 0;
-        as.n     = as.handle->poll(span<async::io_completion>(as.completions.data(), as.completions.size()));
+        if (as.i >= as.n && !as.completions.empty()) {
+            as.i = 0;
+            as.n = as.handle->poll(as.completions);
+        }
         lua_getiuservalue(L, 1, 1);
         return 1;
     }
@@ -485,8 +386,10 @@ namespace bee::lua_async {
     static int async_wait(lua_State* L) {
         auto& as    = lua::checkudata<lua_async>(L, 1);
         int timeout = lua::optinteger<int, -1>(L, 2);
-        as.i        = 0;
-        as.n        = as.handle->wait(span<async::io_completion>(as.completions.data(), as.completions.size()), timeout);
+        if (as.i >= as.n && !as.completions.empty()) {
+            as.i = 0;
+            as.n = as.handle->wait(as.completions, timeout);
+        }
         lua_getiuservalue(L, 1, 1);
         return 1;
     }
@@ -585,21 +488,138 @@ namespace bee::lua_async {
         return 0;
     }
 
-    static int async_mt_close(lua_State* L) {
-        auto& as = lua::checkudata<lua_async>(L, 1);
-        as.handle->stop();
+    static void stop_loop(lua_State* L, int idx) {
+        auto& as = lua::checkudata<lua_async>(L, idx);
+        if (lua_getiuservalue(L, idx, pending_buffers) == LUA_TNIL) return;
+#if defined(_WIN32)
+        // Closing the completion port does not cancel a socket's outstanding
+        // I/O. Keep the buffers alive until IOCP has returned every request.
+        size_t pending = 0;
         lua_pushnil(L);
-        lua_setiuservalue(L, 1, 2);
+        while (lua_next(L, -2)) {
+            if (lua_isuserdata(L, -1)) {
+                const auto fd = buffer_fd(L, -1);
+                if (fd != net::retired_fd) as.handle->cancel(fd);
+                ++pending;
+            }
+            lua_pop(L, 1);
+        }
+        while (pending) {
+            if (as.i >= as.n) {
+                as.i = 0;
+                as.n = as.handle->wait(as.completions, -1);
+            }
+            for (; as.i < as.n; ++as.i) {
+                const auto& c = as.completions[as.i];
+                if (c.op == async::async_op::read || c.op == async::async_op::write) {
+                    --pending;
+                } else if (c.op == async::async_op::accept && c.status == async::async_status::success) {
+                    net::socket::close(static_cast<net::fd_t>(c.bytes_transferred));
+                }
+            }
+        }
+#endif
+        as.handle->stop();
+        as.i = as.n = 0;
+        as.completions = {};
+        lua_pushnil(L);
+        lua_setiuservalue(L, idx, pending_buffers);
+        lua_pushnil(L);
+        lua_setiuservalue(L, idx, 2);
+    }
+
+    static int async_mt_close(lua_State* L) {
+        stop_loop(L, 1);
         return 0;
     }
 
     static int async_stop(lua_State* L) {
-        async_mt_close(L);
+        stop_loop(L, 1);
         lua_pushboolean(L, 1);
         return 1;
     }
 
-    // ---- read_buf (readbuf) methods ----
+    // ---- socket buffers ----
+
+    template <class Buffer>
+    static int buffer_gc(lua_State* L) {
+        // A submitted buffer can only be collected together with its loop.
+        if (lua::toudata<Buffer>(L, 1).in_flight) {
+            lua_getiuservalue(L, 1, buffer_slot::loop);
+            stop_loop(L, lua_gettop(L));
+        }
+        return lua::udata_destroy<Buffer>(L);
+    }
+
+    static void bind_buffer(lua_State* L, int token_idx) {
+        lua_pushvalue(L, 1);
+        lua_setiuservalue(L, -2, buffer_slot::loop);
+        lua_pushvalue(L, 2);
+        lua_setiuservalue(L, -2, buffer_slot::socket);
+        lua_pushvalue(L, token_idx);
+        lua_setiuservalue(L, -2, buffer_slot::token);
+    }
+
+    static int async_readbuf(lua_State* L) {
+        lua::checkudata<lua_async>(L, 1);
+        lua_socket::checkfd(L, 2);
+        const lua_Integer size = luaL_checkinteger(L, 3);
+        if (size <= 0) return luaL_error(L, "bufsize must be positive");
+        luaL_checkany(L, 4);
+        lua::newudata<async::read_buf>(L, static_cast<size_t>(size));
+        bind_buffer(L, 4);
+        return 1;
+    }
+
+    static int async_writebuf(lua_State* L) {
+        lua::checkudata<lua_async>(L, 1);
+        lua_socket::checkfd(L, 2);
+        luaL_checkany(L, 3);
+        lua::newudata<async::write_buf>(L);
+        bind_buffer(L, 3);
+        lua_newtable(L);
+        lua_setiuservalue(L, -2, buffer_slot::strings);
+        return 1;
+    }
+
+    static bool submit(async::async& as, net::fd_t fd, async::read_buf& rb, uint64_t id) {
+        // Cover both free regions when the ring wraps.
+        net::socket::iobuf bufs[2];
+        const size_t len = rb.write_len();
+        bufs[0].set(rb.write_ptr(), len);
+        if (len == rb.free_cap()) return as.submit_read(fd, { bufs, 1 }, id);
+        bufs[1].set(rb.wrap_ptr(), rb.free_cap() - len);
+        return as.submit_read(fd, bufs, id);
+    }
+
+    static bool submit(async::async& as, net::fd_t fd, async::write_buf& wb, uint64_t id) {
+        return as.submit_write(fd, wb.build_iov(), id);
+    }
+
+    template <class Buffer>
+    static int buffer_submit(lua_State* L) {
+        auto& buf = lua::checkudata<Buffer>(L, 1);
+        lua_getiuservalue(L, 1, buffer_slot::loop);
+        auto& as = lua::checkudata<lua_async>(L, -1);
+        if (lua_getiuservalue(L, -1, pending_buffers) == LUA_TNIL)
+            return lua::return_error(L, "async is stopped");
+        if (!buf.can_submit()) {
+            lua_pushboolean(L, 0);
+            return 1;
+        }
+        const auto fd = buffer_fd(L, 1);
+        if (fd == net::retired_fd) return lua::return_error(L, "socket is closed");
+        lua_pushvalue(L, 1);
+        const int id = luaL_ref(L, -2);
+        if (!submit(*as.handle, fd, buf, id)) {
+            const int err = lua::last_net_error();
+            luaL_unref(L, -1, id);
+            return lua::return_net_error(L, "submit", err);
+        }
+        buf.in_flight = true;
+        lua_pushboolean(L, 1);
+        return 1;
+    }
 
     static int rb_read(lua_State* L) {
         auto& rb = lua::checkudata<async::read_buf>(L, 1);
@@ -646,36 +666,16 @@ namespace bee::lua_async {
         return 1;
     }
 
-    static int async_readbuf_create(lua_State* L) {
-        lua_Integer bufsize = luaL_checkinteger(L, 1);
-        if (bufsize <= 0) return luaL_error(L, "bufsize must be positive");
-        lua::newudata<async::read_buf>(L, static_cast<size_t>(bufsize));
-        return 1;
-    }
-
-    // ---- write_buf (writebuf) methods ----
-
-    // async.writebuf(hwm) -> write_buf userdata
-    static int async_writebuf_create(lua_State* L) {
-        lua_Integer hwm = luaL_optinteger(L, 1, 64 * 1024);
-        if (hwm <= 0) return luaL_error(L, "hwm must be positive");
-        auto& wb = lua::newudata<async::write_buf>(L);
-        wb.set_hwm(static_cast<size_t>(hwm));
-        return 1;
-    }
-
-    // wb:write(data) -> bool  (true = buffered >= hwm after enqueue)
     static int wb_write(lua_State* L) {
         auto& wb         = lua::checkudata<async::write_buf>(L, 1);
         size_t len       = 0;
         const char* data = luaL_checklstring(L, 2, &len);
-        if (len == 0) {
-            lua_pushboolean(L, 0);
-            return 1;
+        if (len) {
+            lua_getiuservalue(L, 1, buffer_slot::strings);
+            lua_pushvalue(L, 2);
+            wb.enqueue(data, len, luaL_ref(L, -2));
         }
-        lua_pushvalue(L, 2);
-        int str_ref = luaL_ref(L, LUA_REGISTRYINDEX);
-        lua_pushboolean(L, wb.enqueue(data, len, str_ref) ? 1 : 0);
+        lua_pushinteger(L, static_cast<lua_Integer>(wb.get_buffered()));
         return 1;
     }
 
@@ -689,7 +689,14 @@ namespace bee::lua_async {
     // wb:close() -- release all queued strings (called on stream close)
     static int wb_close(lua_State* L) {
         auto& wb = lua::checkudata<async::write_buf>(L, 1);
-        wb.clear([L](int ref) { luaL_unref(L, LUA_REGISTRYINDEX, ref); });
+        if (wb.in_flight) {
+            lua_getiuservalue(L, 1, buffer_slot::loop);
+            if (lua_getiuservalue(L, -1, pending_buffers) != LUA_TNIL)
+                return luaL_error(L, "write is in progress");
+            wb.in_flight = false;
+        }
+        lua_getiuservalue(L, 1, buffer_slot::strings);
+        wb.clear([L](int ref) { luaL_unref(L, -1, ref); });
         return 0;
     }
 
@@ -697,8 +704,8 @@ namespace bee::lua_async {
 
     static void metatable(lua_State* L) {
         static luaL_Reg lib[] = {
-            { "submit_write", async_submit_write },
-            { "submit_read", async_submit_read },
+            { "readbuf", async_readbuf },
+            { "writebuf", async_writebuf },
             { "submit_accept", async_submit_accept },
             { "submit_connect", async_submit_connect },
             { "submit_file_read", async_submit_file_read },
@@ -733,6 +740,8 @@ namespace bee::lua_async {
         auto& as  = lua::checkudata<lua_async>(L, -1);
         as.handle = std::move(handle);
         as.refs   = luaref_init(L);
+        lua_newtable(L);
+        lua_setiuservalue(L, -2, pending_buffers);
         lua_pushvalue(L, -1);
         lua_pushcclosure(L, async_completions, 1);
         lua_setiuservalue(L, -2, 1);
@@ -743,8 +752,6 @@ namespace bee::lua_async {
         struct luaL_Reg l[] = {
             { "create", async_create },
             { "event", event_create },
-            { "readbuf", async_readbuf_create },
-            { "writebuf", async_writebuf_create },
             { NULL, NULL },
         };
         luaL_newlib(L, l);
@@ -776,7 +783,7 @@ DEFINE_LUAOPEN(async)
 namespace bee::lua {
     template <>
     struct udata<lua_async::lua_async> {
-        static inline int nupvalue   = 2;
+        static inline int nupvalue   = lua_async::pending_buffers;
         static inline auto metatable = bee::lua_async::metatable;
     };
     template <>
@@ -790,8 +797,12 @@ namespace bee::lua {
     };
     template <>
     struct udata<async::read_buf> {
+        static inline int nupvalue = lua_async::buffer_slot::token;
         static inline auto metatable = [](lua_State* L) {
+            lua_pushcfunction(L, lua_async::buffer_gc<async::read_buf>);
+            lua_setfield(L, -2, "__gc");
             static luaL_Reg lib[] = {
+                { "submit", lua_async::buffer_submit<async::read_buf> },
                 { "read", lua_async::rb_read },
                 { "readline", lua_async::rb_readline },
                 { NULL, NULL }
@@ -803,8 +814,12 @@ namespace bee::lua {
     };
     template <>
     struct udata<async::write_buf> {
+        static inline int nupvalue = lua_async::buffer_slot::strings;
         static inline auto metatable = [](lua_State* L) {
+            lua_pushcfunction(L, lua_async::buffer_gc<async::write_buf>);
+            lua_setfield(L, -2, "__gc");
             static luaL_Reg lib[] = {
+                { "submit", lua_async::buffer_submit<async::write_buf> },
                 { "write", lua_async::wb_write },
                 { "buffered", lua_async::wb_buffered },
                 { "close", lua_async::wb_close },

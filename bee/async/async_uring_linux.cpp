@@ -63,6 +63,7 @@ enum {
 // Opcodes we use
 enum {
     BEE__IORING_OP_ACCEPT   = 13,
+    BEE__IORING_OP_ASYNC_CANCEL = 14,
     BEE__IORING_OP_CONNECT  = 16,
     BEE__IORING_OP_READ     = 22,
     BEE__IORING_OP_WRITE    = 23,
@@ -73,6 +74,11 @@ enum {
     BEE__IORING_OP_POLL_ADD = 6,
     BEE__IORING_OP_TIMEOUT  = 11,  // kernel 5.4+
     BEE__IORING_OP_MSG_RING = 40,  // kernel 5.18+
+};
+
+enum {
+    BEE__IORING_ASYNC_CANCEL_ALL = 1u,
+    BEE__IORING_ASYNC_CANCEL_FD  = 2u,
 };
 
 struct bee__io_sqring_offsets {
@@ -119,6 +125,7 @@ struct bee__io_uring_sqe {
         uint32_t open_flags;
         uint32_t statx_flags;
         uint32_t accept_flags;  // used by IORING_OP_ACCEPT
+        uint32_t cancel_flags;  // used by IORING_OP_ASYNC_CANCEL
         uint32_t msg_flags;     // used by IORING_OP_SEND / RECV
     };
     uint64_t user_data;
@@ -370,6 +377,40 @@ namespace bee::async {
         return *ring->sqtail - load_acquire(ring->sqhead);
     }
 
+    static bool flush_submissions(io_uring* ring) noexcept {
+        while (auto pending = uring_pending(ring)) {
+            const int n = sys_io_uring_enter(ring->ringfd, pending, 0, 0, nullptr);
+            if (n < 0 && errno == EINTR) continue;
+            if (n <= 0) return false;
+        }
+        return true;
+    }
+
+    static bool cancel_fd(io_uring* ring, int fd) noexcept {
+        if (uring_pending(ring) > ring->sqmask && !flush_submissions(ring))
+            return false;
+        auto* sqe         = uring_get_sqe(ring);
+        sqe->opcode       = BEE__IORING_OP_ASYNC_CANCEL;
+        sqe->fd           = fd;
+        sqe->cancel_flags = BEE__IORING_ASYNC_CANCEL_FD | BEE__IORING_ASYNC_CANCEL_ALL;
+        sqe->user_data    = pack_user_data(async_op::internal, 0);
+        uring_submit(ring);
+        // Submit through the cancel before the caller can close and reuse fd.
+        return flush_submissions(ring);
+    }
+
+    static bool supports_cancel_fd(io_uring* ring) noexcept {
+        // A new ring has no matching requests. Older kernels reject the flags.
+        if (!cancel_fd(ring, ring->ringfd)) return false;
+        while (load_acquire(ring->cqtail) == 0) {
+            if (sys_io_uring_enter(ring->ringfd, 0, 1, BEE__IORING_ENTER_GETEVENTS, nullptr) < 0 && errno != EINTR)
+                return false;
+        }
+        const int result = ring->cqes[0].res;
+        store_release(ring->cqhead, 1);
+        return result == 0 || result == -ENOENT;
+    }
+
     // ---- Persistent events ----
 
     bool async_uring::supports_msg_ring(int fd) noexcept {
@@ -479,8 +520,7 @@ namespace bee::async {
                 head++;
                 continue;
             }
-            // Skip internal timeout CQEs — they are never surfaced to the caller.
-            if (op == async_op::timeout) {
+            if (op == async_op::internal) {
                 head++;
                 continue;
             }
@@ -510,7 +550,7 @@ namespace bee::async {
                     c.error_code        = 0;
                 }
             } else {
-                c.status            = async_status::error;
+                c.status            = cqe.res == -ECANCELED ? async_status::cancel : async_status::error;
                 c.bytes_transferred = 0;
                 c.error_code        = -cqe.res;
             }
@@ -537,9 +577,10 @@ namespace bee::async {
 
     async_uring::async_uring()
         : m_ring(new io_uring {}) {
-        if (uring_init(kEntries, m_ring)) {
+        if (uring_init(kEntries, m_ring) && supports_cancel_fd(m_ring)) {
             m_ringfd = m_ring->ringfd;
         } else {
+            uring_exit(m_ring);
             delete m_ring;
             m_ring = nullptr;
         }
@@ -710,7 +751,7 @@ namespace bee::async {
                     sqe->opcode    = BEE__IORING_OP_TIMEOUT;
                     sqe->addr      = reinterpret_cast<uintptr_t>(&ts);
                     sqe->len       = 1;  // min_complete: fire after 1 other CQE or on expiry
-                    sqe->user_data = pack_user_data(async_op::timeout, 0);
+                    sqe->user_data = pack_user_data(async_op::internal, 0);
                     uring_submit(m_ring);
                     pending = uring_pending(m_ring);
                 } else {
@@ -748,10 +789,8 @@ namespace bee::async {
         }
     }
 
-    void async_uring::cancel(net::fd_t /*fd*/) {
-        // 这是一个空操作。对于 io_uring，这个调用不会取消挂起的操作。
-        // 当文件描述符关闭时，这些操作将被内核取消，并最终以 ECANCELED 错误完成。
-        // 要实现立即取消，需要使用 IORING_OP_ASYNC_CANCEL。
+    void async_uring::cancel(net::fd_t fd) {
+        if (m_ring) cancel_fd(m_ring, fd);
     }
 
 }  // namespace bee::async

@@ -21,7 +21,7 @@ namespace bee::async {
         file_write,
         fd_poll,
         event,    // persistent event notification
-        timeout,  // internal: IORING_OP_TIMEOUT fallback, never surfaced to caller
+        internal, // io_uring timeout and cancellation acknowledgements
     };
 
     class event;

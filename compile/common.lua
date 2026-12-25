@@ -283,6 +283,9 @@ lm:source_set "source_bee" {
             "user32",
             "version",
             "synchronization",
+            "secur32",
+            "crypt32",
+            "ncrypt",
             lm.arch == "x86" and "dbghelp",
         },
     },
@@ -296,6 +299,8 @@ lm:source_set "source_bee" {
         ldflags = "-pthread",
         links = {
             "stdc++fs",
+            "ssl",
+            "crypto",
             --"unwind",
             --"bfd",
         }
@@ -305,26 +310,31 @@ lm:source_set "source_bee" {
             "Foundation",
             "CoreFoundation",
             "CoreServices",
+            "Security",
         }
     },
     ios = {
         sources = {
             "!binding/lua_filewatch.cpp",
+            "!binding/lua_tls.cpp",
         },
         frameworks = "Foundation",
     },
+    android = {
+        sources = "!binding/lua_tls.cpp",
+    },
     netbsd = {
-        links = ":libinotify.a",
+        links = { ":libinotify.a", "ssl", "crypto" },
         linkdirs = "/usr/pkg/lib",
         ldflags = "-pthread"
     },
     freebsd = {
-        links = "inotify",
+        links = { "inotify", "ssl", "crypto" },
         linkdirs = "/usr/local/lib",
         ldflags = "-pthread"
     },
     openbsd = {
-        links = ":libinotify.a",
+        links = { ":libinotify.a", "ssl", "crypto" },
         linkdirs = "/usr/local/lib/inotify",
         ldflags = "-pthread"
     },

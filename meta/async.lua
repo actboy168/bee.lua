@@ -21,30 +21,19 @@ local async = {}
 ---@class bee.async.fd
 local asfd = {}
 
----提交流式异步读操作（使用 ring buffer，自动处理回绕）
----若 ring buffer 空闲不足（背压）则不投递，返回 false。
----当空闲区域跨越缓冲区末尾时（回绕场景），自动拆分为两段一次提交，
----减少系统调用次数；无回绕时等同于单段读取。
----completion 的 op 为 OP_READ。
----底层 submit 系统调用失败时返回 nil, err。
----@param rb bee.async.readbuf 接收缓冲区对象
----@param fd bee.socket.fd socket 对象
----@param udata any 用户自定义数据，completion 时原样返回
----@return boolean? # 成功投递返回true，背压返回false，系统调用失败返回nil
----@return string? # 系统调用失败时的错误消息
-function asfd:submit_read(rb, fd, udata)
+---为 socket 创建接收缓冲区，绑定到当前异步 I/O 实例。
+---@param fd bee.socket.fd
+---@param bufsize integer 环形缓冲区大小，向上取整到 2 的幂，最小 16
+---@param udata any 每次 OP_READ 返回的用户数据
+---@return bee.async.readbuf
+function asfd:readbuf(fd, bufsize, udata)
 end
 
----提交 writebuf 异步写操作
----将 wb 队列中的所有数据写入 fd。C 层自动 drain（包括 partial write 重试），
----队列清空后产生一次 Lua-visible completion（bytes=0）。
----若 wb 为空或已有 in-flight 请求，则直接返回 true 不投递。
----@param wb bee.async.writebuf 写缓冲区对象
----@param fd bee.socket.fd socket 对象
----@param udata any 用户自定义数据，队列清空时作为 completion 的 udata 返回
----@return boolean? # 成功返回true，失败返回nil
----@return string? # 错误消息
-function asfd:submit_write(wb, fd, udata)
+---为 socket 创建发送队列，绑定到当前异步 I/O 实例。
+---@param fd bee.socket.fd
+---@param udata any 每次 OP_WRITE 返回的用户数据
+---@return bee.async.writebuf
+function asfd:writebuf(fd, udata)
 end
 
 ---提交异步accept操作
@@ -129,6 +118,7 @@ function asfd:associate(fd)
 end
 
 ---取消 socket 上的待处理 I/O，或解除事件与当前实例的关联。
+---已提交的读写在取出完成通知前仍占用缓冲区，已完成的操作可能返回原结果。
 ---尚未由 wait 或 poll 取出的事件保留置位状态，可以重新关联。
 ---@param fd bee.socket.fd|bee.async.event
 function asfd:cancel(fd)
@@ -147,26 +137,24 @@ end
 function asfd:wait(timeout)
 end
 
----停止异步实例，解除所有事件关联。
+---停止异步实例，解除事件关联。已绑定的缓冲区不能再提交，socket 仍由调用方关闭。
 ---@return boolean
 function asfd:stop()
 end
 
----创建写缓冲区对象
----@param hwm? integer 高水位阈值（字节数），默认 65536
----@return bee.async.writebuf
-function async.writebuf(hwm)
-end
-
----写缓冲区对象
----由 async.writebuf() 创建，通过 wb:write / asfd:submit_write 使用
 ---@class bee.async.writebuf
 local writebuf = {}
 
----将数据追加到写缓冲区
----@param data string 要发送的数据
----@return boolean # true 表示缓冲字节数 >= hwm（调用方应在 Lua 侧背压等待）
+---追加字符串，可在提交前合并多段数据，也可在发送过程中继续追加。
+---@param data string
+---@return integer # 追加后队列持有的字符串总字节数
 function writebuf:write(data)
+end
+
+---开始发送。部分写和发送中追加的数据自动续写，排空或失败时返回一次 OP_WRITE，字节数为 0。
+---@return boolean? # 成功提交返回 true，队列为空或已有在途写返回 false，提交失败返回 nil
+---@return string? # 提交失败时的错误消息
+function writebuf:submit()
 end
 
 ---返回当前缓冲队列中的总字节数
@@ -174,20 +162,18 @@ end
 function writebuf:buffered()
 end
 
----释放队列中所有待发字符串（在流关闭时调用）
+---清空尚未提交的队列。发送过程中不能清空。
 function writebuf:close()
 end
 
-
----@param bufsize integer 缓冲区大小（会向上取整到最近的2的幂）
----@return bee.async.readbuf
-function async.readbuf(bufsize)
-end
-
----接收缓冲区对象（ring buffer）
----由 async.readbuf() 创建，通过 submit_read / rb:read() 使用
 ---@class bee.async.readbuf
 local readbuf = {}
+
+---向环形缓冲区的空闲区域提交一次读取，完成时返回 OP_READ 和本次读取的字节数。
+---@return boolean? # 成功提交返回 true，缓冲区已满或已有在途读返回 false，提交失败返回 nil
+---@return string? # 提交失败时的错误消息
+function readbuf:submit()
+end
 
 ---从 ring buffer 读取数据
 ---@param n? integer 读取字节数，nil 表示读取全部可用数据

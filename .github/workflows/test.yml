@@ -9,7 +9,6 @@ jobs:
         - ubuntu-22.04
         - ubuntu-24.04-arm
         - windows-latest
-        - macos-15
         - macos-26
         - macos-15-intel
     runs-on: ${{ matrix.os }}
@@ -135,7 +134,7 @@ jobs:
           install: |
             apt-get update -q -y
             apt-get install -q -y gcc g++ ninja-build
-            apt-get install -q -y binutils-dev libunwind-dev
+            apt-get install -q -y binutils-dev libunwind-dev libssl-dev
           run: |
             pushd luamake
             ./compile/build.sh notest

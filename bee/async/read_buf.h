@@ -20,13 +20,16 @@ namespace bee::async {
     // Lifetime: held as a Lua userdata object; GC handles deallocation.
     // Thread safety: none -- accessed from a single Lua thread.
     struct read_buf {
+        bool in_flight = false;
+
         // --------------- capacity / state queries ---------------
 
         size_t size() const noexcept { return tail_ - head_; }
         size_t free_cap() const noexcept { return cap_ - size(); }
         bool empty() const noexcept { return head_ == tail_; }
+        bool can_submit() const noexcept { return !in_flight && free_cap() != 0; }
 
-        // --------------- producer side (used by submit_stream_read) ---------------
+        // --------------- producer side ---------------
 
         // Pointer to the start of the contiguous free region.
         char* write_ptr() noexcept {

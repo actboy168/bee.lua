@@ -94,15 +94,14 @@ namespace bee::async {
             dispatch_suspend(s->read_src);
             this->enqueue_completion(c);
         });
-        dispatch_source_set_cancel_handler(s->read_src, ^{
-            dispatch_release(s->read_src);
-            s->read_src = nullptr;
-        });
+        auto read_src = s->read_src;
+        dispatch_source_set_cancel_handler(read_src, ^{ dispatch_release(read_src); });
 
         // Create persistent write source (starts suspended).
         s->write_src = dispatch_source_create(DISPATCH_SOURCE_TYPE_WRITE, fd, 0, m_queue);
         if (!s->write_src) {
             dispatch_source_cancel(s->read_src);
+            dispatch_resume(s->read_src);
             delete s; m_fd_map.erase(fd); return nullptr;
         }
         dispatch_source_set_event_handler(s->write_src, ^{
@@ -130,10 +129,8 @@ namespace bee::async {
             dispatch_suspend(s->write_src);
             this->enqueue_completion(c);
         });
-        dispatch_source_set_cancel_handler(s->write_src, ^{
-            dispatch_release(s->write_src);
-            s->write_src = nullptr;
-        });
+        auto write_src = s->write_src;
+        dispatch_source_set_cancel_handler(write_src, ^{ dispatch_release(write_src); });
 
         // Both sources start suspended; resume only on demand.
         return s;
@@ -144,18 +141,22 @@ namespace bee::async {
         if (it == m_fd_map.end()) return;
         fd_sources* s = it->second;
         m_fd_map.erase(it);
-        // Cancel sources; cancel handlers will release and set ptr to nullptr.
-        if (s->read_src) {
-            // Must resume before cancel if suspended, otherwise cancel blocks.
-            if (!s->r.pending) dispatch_resume(s->read_src);
+        // Serialize with the handlers so a completed operation is not cancelled twice.
+        dispatch_sync(m_queue, ^{
+            if (s->r.pending) {
+                enqueue_completion({ s->r.request_id, async_status::cancel, async_op::read, 0, 0 });
+            } else {
+                dispatch_resume(s->read_src);
+            }
             dispatch_source_cancel(s->read_src);
-        }
-        if (s->write_src) {
-            if (!s->w.pending) dispatch_resume(s->write_src);
+            if (s->w.pending) {
+                enqueue_completion({ s->w.request_id, async_status::cancel, async_op::write, 0, 0 });
+            } else {
+                dispatch_resume(s->write_src);
+            }
             dispatch_source_cancel(s->write_src);
-        }
-        // Delete the fd_sources struct after dispatch finishes on m_queue.
-        dispatch_async(m_queue, ^{ delete s; });
+        });
+        delete s;
     }
 
     bool async::associate(net::fd_t fd) {

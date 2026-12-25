@@ -1523,19 +1523,12 @@ local isWindowsShell; do
         if package.config:sub(1, 1) ~= "\\" then
             return false
         end
-        -- Use env vars to detect Unix-like shells (Git Bash/MSYS/MSYS2/Cygwin).
-        -- These are set by default in those environments, zero cost to check.
+        -- Native Windows terminals can set TERM too. Check the shell environment.
         if os.getenv "MSYSTEM" then
             return false
         end
         local shell = os.getenv "SHELL"
-        if shell and shell:match "/" then
-            return false
-        end
-        if os.getenv "TERM" then
-            return false
-        end
-        return true
+        return not (shell and shell:match "/")
     end
     if options.shell then
         isWindowsShell = options.shell ~= "sh"
