@@ -190,6 +190,7 @@ do
         local owner <const> = group or batch
         local ok <const>, err <const> = pcall(owner.wait, owner)
         assert(not ok and tostring(err):find("own group", 1, true))
+        assert(not pcall(owner.select, owner))
         done = done + 1
     end
     batch:fork(function()
@@ -257,6 +258,60 @@ batch:fork(function() assert(task.wakeup(gate, "go")) end)
 batch:call(task.id, "echo", "discarded")
 assert(select("#", batch:wait()) == 0)
 assert(values.n == 3 and values[1] == nil and values[2] == 42 and values[3] == nil)
+
+-- A later job can finish first. Waiting for a particular result leaves
+-- earlier and later completions in order, including nil and empty returns.
+do
+    local blocked <const> = batch:fork(task.wait, gate)
+    local first <const> = batch:fork(function() return nil, false, nil end)
+    local middle <const> = batch:fork(function() return "middle" end)
+    local last <const> = batch:fork(function() end)
+    assert(batch:wait(middle) == "middle")
+    local result <const> = table.pack(batch:select())
+    assert(result.n == 5 and result[1] == first and result[2])
+    assert(result[3] == nil and result[4] == false and result[5] == nil)
+    assert(not pcall(batch.wait, batch, first))
+    assert(not pcall(batch.wait, batch, middle))
+    assert(not pcall(batch.wait, task.async(), blocked))
+    assert(select("#", batch:wait(last)) == 0)
+    local added <const> = batch:fork(function()
+        assert(not pcall(batch.select, batch))
+        assert(task.wakeup(gate, "released"))
+        return "added"
+    end)
+    assert(batch:wait(blocked) == "released")
+    local id <const>, ok <const>, value <const> = batch:select()
+    assert(id == added and ok and value == "added")
+    assert(batch:select() == nil)
+end
+
+-- A join drops buffered results before the remaining tasks finish and
+-- reports only the first error that the caller has not already consumed.
+do
+    local weak <const> = setmetatable({}, { __mode = "v" })
+    local handled <const> = batch:fork(error, "handled")
+    batch:fork(function()
+        local value <const> = {}
+        weak[1] = value
+        return value
+    end)
+    batch:fork(error, "first remaining")
+    task.sleep(0)
+    local id <const>, ok <const>, err <const> = batch:select()
+    assert(id == handled and not ok and tostring(err):find("handled", 1, true))
+    collectgarbage("collect")
+    assert(weak[1])
+    local released
+    batch:fork(function()
+        collectgarbage("collect")
+        released = weak[1] == nil
+        error("last remaining")
+    end)
+    local joined <const>, why <const> = pcall(batch.wait, batch)
+    assert(released and not joined and tostring(why):find("first remaining", 1, true))
+    assert(batch:select() == nil)
+    batch:wait()
+end
 
 -- An async reply completes the group without waking users of the group as a token.
 local notified = false

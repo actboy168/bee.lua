@@ -174,6 +174,28 @@ group:call(a, "echo", nil)
 group:call(a, "echo", 42)
 group:wait()
 
+-- Mix RPCs and local jobs. select returns the next completion, whereas
+-- wait(id) leaves other replies available even if they arrive first.
+do
+    local slow <const> = group:call(a, "wait_for_release", 19)
+    local fast <const> = group:call(b, "yield_echo", nil, false, nil)
+    local reply <const> = table.pack(group:select())
+    assert(reply.n == 5 and reply[1] == fast and reply[2])
+    assert(reply[3] == nil and reply[4] == false and reply[5] == nil)
+    local release <const> = group:fork(task.call, a, "release", 19)
+    assert(group:wait(slow) == 19)
+    assert(select("#", group:wait(release)) == 0)
+    local echo <const> = group:call(a, "echo", nil, 42, nil)
+    local result <const> = table.pack(group:wait(echo))
+    assert(result.n == 3 and result[1] == nil and result[2] == 42 and result[3] == nil)
+    local failed <const> = group:call(a, "fail")
+    local id <const>, ok <const>, err <const> = group:select()
+    assert(id == failed and not ok and tostring(err):find("expected handler failure", 1, true))
+    rejected("expected handler failure", group.wait, group, group:call(a, "fail"))
+    assert(group:select() == nil)
+    group:wait()
+end
+
 task.call(dead, "quit")
 while task.service_exists(dead) do task.sleep(1) end
 

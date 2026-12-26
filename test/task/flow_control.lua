@@ -283,15 +283,16 @@ for i = 1, 32 do
 end
 local function wake_sleepers(step)
     local group <const> = task.async()
-    local count = 0
-    local function probe(i)
-        local value = task.call(sleepers[i], "pause", i % 5 + 1)
-        assert(value == sleepers[i])
-        count = count + 1
+    local requests <const> = {}
+    for i = 1, #sleepers, step do
+        local id <const> = group:call(sleepers[i], "pause", i % 5 + 1)
+        requests[id] = sleepers[i]
     end
-    for i = 1, #sleepers, step do group:fork(probe, i) end
-    group:wait()
-    assert(count == (#sleepers + step - 1) // step)
+    for id, ok, value in group.select, group do
+        assert(ok and requests[id] == value, tostring(value))
+        requests[id] = nil
+    end
+    assert(not next(requests))
 end
 wake_sleepers(1)
 for i = 2, #sleepers, 2 do task.call(sleepers[i], "quit") end

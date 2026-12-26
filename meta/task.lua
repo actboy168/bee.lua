@@ -94,24 +94,39 @@ end
 function task.fork(func, ...)
 end
 
+---同一组只允许一个等待者。组内任务不能等待自身所在的组。
+---每个结果只能消费一次。等待期间可以继续添加任务。
 ---@class bee.task.group
 local group = {}
 
----异步调用服务，忽略返回值。
+---异步调用服务。投递失败时直接抛出错误。
 ---@param address integer 无符号 32 位服务地址
 ---@param command string
 ---@param ... any
+---@return integer request 任务标识
 function group:call(address, command, ...)
 end
 
 ---将本地任务加入组中，与 task.fork 按提交顺序开始执行。
 ---@param func function
 ---@param ... any
+---@return integer request 任务标识
 function group:fork(func, ...)
 end
 
----等待组内所有任务完成，如有错误则抛出第一个错误。组内任务直接等待自身所在的组会报错。
-function group:wait()
+---按完成顺序取出一个结果。任务失败时返回任务标识、false 和错误对象。
+---@return integer? request 全部任务已完成且结果已取完时返回 nil
+---@return boolean? ok
+---@return any ...
+function group:select()
+end
+
+---指定任务时等待并返回其全部返回值，失败时抛出异常。
+---不指定任务时等待全部完成，丢弃剩余结果，抛出尚未消费的第一个异常。
+---@overload fun(self: bee.task.group)
+---@param request integer 由本组的 call 或 fork 返回的任务标识
+---@return any ...
+function group:wait(request)
 end
 
 ---@return bee.task.group

@@ -401,7 +401,7 @@ end
 
 -- RPC sessions and timers
 
--- A session routes a reply to a coroutine, a timeout callback or an async group.
+-- A session routes a reply to a coroutine, a timeout callback or an async request.
 local session_waiters <const> = {}
 local session_id = 0
 
@@ -471,29 +471,83 @@ function task.traceback()
 	return table.concat(lines, "\n")
 end
 
--- Async groups share one completion count and retain the first error.
+-- Async groups
 
-local async <const> = {}
 local async_reply, run_jobs
 do
+	local async <const> = {}
 	async.__index = async
 	local runner_group <const> = {}
+	local pending <const> = {}
+	local ALL <const> = 0
+	local next_id = 0
 
-	local function finish(obj)
-		obj._pending = obj._pending - 1
-		if obj._pending == 0 and type(obj._waiter) == "thread" then
-			enqueue(obj._waiter)
-			obj._waiter = true  -- Already queued, still the only waiter.
+	-- The same ID travels in the ready queue for a job or in session_waiters
+	-- for an RPC. A request needs no result storage until it completes.
+	local function submit(group)
+		next_id = next_id + 1
+		pending[next_id] = group
+		group._pending = group._pending + 1
+		return next_id
+	end
+
+	local function finish(group, id, ok, ...)
+		pending[id] = nil
+		group._pending = group._pending - 1
+		if group._target == ALL then
+			if not ok and group._err == nil then
+				group._err = ...
+			end
+			if group._pending > 0 then
+				return
+			end
+		else
+			-- Link results in completion order. wait(id) can unlink any one
+			-- without scanning or disturbing the order seen by select().
+			local result <const> = table.pack(ok, ...)
+			local tail <const> = group._tail
+			group[id] = result
+			result.prev = tail
+			if tail then
+				group[tail].next = id
+			else
+				group._head = id
+			end
+			group._tail = id
+			if group._target and group._target ~= id then
+				return
+			end
+		end
+		if type(group._waiter) == "thread" then
+			enqueue(group._waiter)
+			group._waiter = true  -- Already queued, still the only waiter.
 		end
 	end
 
-	function async_reply(obj, kind, msg)
-		if kind == MESSAGE_ERROR and obj._err == nil then
-			obj._err = native.unpack_payload(msg)
+	local function take(group, id)
+		local result <const> = group[id]
+		if result.prev then
+			group[result.prev].next = result.next
 		else
-			native.discard_payload(msg)
+			group._head = result.next
 		end
-		finish(obj)
+		if result.next then
+			group[result.next].prev = result.prev
+		else
+			group._tail = result.prev
+		end
+		group[id] = nil
+		return result
+	end
+
+	function async_reply(id, kind, msg)
+		local group <const> = pending[id]
+		local ok <const> = kind == MESSAGE_RESPONSE
+		if group._target == ALL and (ok or group._err ~= nil) then
+			native.discard_payload(msg)
+			return finish(group, id, true)
+		end
+		finish(group, id, ok, native.unpack_payload(msg))
 	end
 
 	local function take_job(func, ...)
@@ -503,44 +557,86 @@ do
 	-- Adjacent group jobs can share a runner, even across groups. If one
 	-- suspends, the next job is still queued for another coroutine.
 	function run_jobs()
+		local id = ready[ready_head]
+		local group = pending[id]
 		repeat
-			local obj <const> = ready[ready_head]
-			runner_group[running_thread] = obj
-			local ok <const>, err <const> = xpcall(take_job(ready_args()))
-			if not ok and obj._err == nil then
-				obj._err = err
-			end
-			finish(obj)
-			local next_target <const> = ready and ready[ready_head]
-		until next_target ~= obj and getmetatable(next_target) ~= async
+			runner_group[running_thread] = group
+			finish(group, id, xpcall(take_job(ready_args())))
+			id = ready and ready[ready_head]
+			group = pending[id]
+		until not group
 		runner_group[running_thread] = nil
 	end
 
 	function async:call(address, ...)
 		local session <const> = next_session()
 		native.send_message(address, session, MESSAGE_REQUEST, ...)
-		self._pending = self._pending + 1
-		session_waiters[session] = self
+		local id <const> = submit(self)
+		session_waiters[session] = id
+		return id
 	end
 
 	function async:fork(func, ...)
-		self._pending = self._pending + 1
-		enqueue(self, func, ...)
+		local id <const> = submit(self)
+		enqueue(id, func, ...)
+		return id
 	end
 
-	function async:wait()
+	local function check_wait(group)
 		-- A local job or an RPC to this service can be part of its own wait.
 		local co <const> = running_thread
-		if runner_group[co] == self or (request_from[co] == native.id and session_waiters[request_session[co]] == self) then
-			error("cannot wait for own group", 2)
+		local id <const> = request_from[co] == native.id and session_waiters[request_session[co]]
+		if runner_group[co] == group or pending[id] == group then
+			error("cannot wait for own group", 3)
 		end
-		-- Keep ownership while queued. Work added before the waiter resumes
-		-- must not queue it twice or let another coroutine take its error.
-		assert(not self._waiter, "async batch already has a waiter")
+		assert(not group._waiter, "async batch already has a waiter")
+	end
+
+	local function suspend(group, target)
+		group._waiter, group._target = running_thread, target
+		yield_session()
+		group._waiter, group._target = nil, nil
+	end
+
+	function async:select()
+		check_wait(self)
+		if not self._head then
+			if self._pending == 0 then
+				return nil
+			end
+			suspend(self)
+		end
+		local id <const> = self._head
+		local result <const> = take(self, id)
+		if not result[1] and type(result[2]) == "table" then
+			setmetatable(result[2], error_mt)
+		end
+		return id, table.unpack(result, 1, result.n)
+	end
+
+	function async:wait(id)
+		check_wait(self)
+		if id ~= nil then
+			if pending[id] == self then
+				suspend(self, id)
+			end
+			assert(type(id) == "number" and self[id], "invalid async request")
+			local result <const> = take(self, id)
+			if not result[1] then
+				rethrow_error(2, result[2])
+			end
+			return table.unpack(result, 2, result.n)
+		end
+
+		while self._head do
+			local result <const> = take(self, self._head)
+			if not result[1] and self._err == nil then
+				self._err = result[2]
+			end
+		end
+		-- More work may be submitted before the queued waiter resumes.
 		while self._pending > 0 do
-			self._waiter = running_thread
-			yield_session()
-			self._waiter = nil
+			suspend(self, ALL)
 		end
 		local err <const> = self._err
 		if err ~= nil then
@@ -869,12 +965,13 @@ local function run()
 			end
 		elseif ready then
 			local target <const> = ready[ready_head]
-			if type(target) ~= "table" then
-				resume_thread(target or new_thread(), dequeue(ready_args()))
-			elseif getmetatable(target) == async then
+			local kind <const> = type(target)
+			if kind == "number" then
 				resume_thread(new_thread(), run_jobs)
-			else
+			elseif kind == "table" then
 				resume_waiter(target, ready_args())
+			else
+				resume_thread(target or new_thread(), dequeue(ready_args()))
 			end
 		elseif quitting then
 			break
