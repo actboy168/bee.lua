@@ -1,6 +1,6 @@
 #include <3rd/lua-patch/bee_newstate.h>
-#include <3rd/lua-seri/lua-seri.h>
 #include <bee/lua/binding.h>
+#include <bee/lua/serialization.h>
 #include <bee/lua/state.h>
 #include <bee/lua/udata.h>
 #include <bee/task/message.h>
@@ -10,8 +10,6 @@
 #include <cstdio>
 #include <new>
 #include <utility>
-
-int luaseri_remove(lua_State *L);
 
 namespace bee::task {
 
@@ -75,7 +73,14 @@ namespace bee::task {
     unpack_payload(lua_State *L) {
         if (lua_isnoneornil(L, 1))
             return 0;
-        return seri_unpackptr(L, lua::checklightud<void *>(L, 1), sizeof(message));
+        return serialization::unpack_owned(L, lua::checklightud<void *>(L, 1), sizeof(message));
+    }
+
+    static int
+    discard_payload(lua_State *L) {
+        if (!lua_isnoneornil(L, 1))
+            message::deleter {}(lua::checklightud<message *>(L, 1));
+        return 0;
     }
 
     static int
@@ -100,7 +105,7 @@ namespace bee::task {
     static int
     send_message(lua_State *L) {
         prepare_message(L, service_op::wait_receipt);
-        // Drop the arguments and serializer temporaries before waiting.
+        // Drop the arguments before waiting.
         lua_settop(L, 0);
         lua_pushboolean(L, 1);
         return lua_yieldk(L, 1, 0, confirm_delivery);
@@ -271,7 +276,7 @@ namespace bee::task {
 
         static const luaL_Reg api[] = {
             // Both operations consume the serialized payload.
-            { "discard_payload", luaseri_remove },
+            { "discard_payload", discard_payload },
             { "unpack_payload", unpack_payload },
             { "start_service", start_service },
             { "send_message", send_message },

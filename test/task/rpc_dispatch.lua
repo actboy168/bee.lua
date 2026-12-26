@@ -155,6 +155,17 @@ local single <const> = table.pack(task.call(a, "echo", nil))
 assert(single.n == 1 and single[1] == nil)
 local values <const> = table.pack(task.call(a, "echo", nil, false, "a\0b", nil))
 assert(values.n == 4 and values[1] == nil and values[2] == false and values[3] == "a\0b" and values[4] == nil)
+do
+    local bytes <const> = ("a\0b"):rep(8192)
+    local id, data = task.call(a, "echo", 42, bytes)
+    collectgarbage "collect"
+    assert(id == 42 and data == bytes)
+    local t = {}
+    for i = 1, 1024 do t[i] = i end
+    t[t] = t
+    local x, y = task.call(a, "echo", t, t)
+    assert(x == y and x[x] == x and x[1024] == 1024)
+end
 -- A yielding handler must preserve holes and a trailing nil in a large reply.
 local many <const> = table.pack(task.call(a, "yield_echo", table.unpack({ [2] = false, [63] = 42 }, 1, 64)))
 assert(many.n == 64 and many[1] == nil and many[2] == false and many[63] == 42 and many[64] == nil)

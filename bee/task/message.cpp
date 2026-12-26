@@ -1,4 +1,4 @@
-#include <3rd/lua-seri/lua-seri.h>
+#include <bee/lua/serialization.h>
 #include <bee/task/message.h>
 
 #include <cstdlib>
@@ -23,7 +23,7 @@ namespace bee::task {
     message::pack(lua_State *L, int skip, service_id from, session_t session, message_type type) {
         if (type == message_type::response && lua_gettop(L) == skip)
             return empty_response(from, session);
-        return make_message(seri_pack(L, skip, nullptr, sizeof(message)), { from, session, type });
+        return make_message(serialization::pack(L, skip, sizeof(message)), { from, session, type });
     }
 
     message::ptr
@@ -33,7 +33,9 @@ namespace bee::task {
 
     message::ptr
     message::error(service_id from, session_t session, const char *text, int len) {
-        return make_message(seri_packstring(text, len, sizeof(message)), { from, session, message_type::error });
+        if (len < 0)
+            return nullptr;
+        return make_message(serialization::pack_string({ text, static_cast<size_t>(len) }, sizeof(message)), { from, session, message_type::error });
     }
 
 }  // namespace bee::task
