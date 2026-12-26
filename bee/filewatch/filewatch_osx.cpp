@@ -1,3 +1,4 @@
+#include <bee/async/async.h>
 #include <bee/filewatch/filewatch.h>
 #include <bee/nonstd/unreachable.h>
 #include <bee/thread/lock.h>
@@ -24,6 +25,8 @@ namespace bee::filewatch {
 
     void watch::stop() noexcept {
         destroy_stream();
+        if (m_loop) m_loop->cancel(m_signal);
+        m_loop = nullptr;
         m_paths.clear();
     }
 
@@ -50,6 +53,7 @@ namespace bee::filewatch {
         if (!FSEventStreamStart(ref)) {
             FSEventStreamInvalidate(ref);
             FSEventStreamRelease(ref);
+            dispatch_release(m_fsevent_queue);
             return false;
         }
         m_stream = ref;
@@ -62,6 +66,8 @@ namespace bee::filewatch {
         }
         FSEventStreamStop(m_stream);
         FSEventStreamInvalidate(m_stream);
+        // No event callbacks may refer to this watch after destruction.
+        dispatch_sync_f(m_fsevent_queue, nullptr, [](void*) {});
         FSEventStreamRelease(m_stream);
         dispatch_release(m_fsevent_queue);
         m_stream = NULL;
@@ -73,6 +79,7 @@ namespace bee::filewatch {
     }
 
     void watch::set_recursive(bool enable) noexcept {
+        const bee::lock_guard guard(m_mutex);
         m_recursive = enable;
     }
 
@@ -101,35 +108,36 @@ namespace bee::filewatch {
             }
             i++;
         }
-        CFArrayRef cf_paths = CFArrayCreate(NULL, (const void**)&paths[0], m_paths.size(), NULL);
-        if (create_stream(cf_paths)) {
-            return;
+        CFArrayRef cf_paths = CFArrayCreate(NULL, (const void**)&paths[0], m_paths.size(), &kCFTypeArrayCallBacks);
+        for (size_t j = 0; j < i; ++j) CFRelease(paths[j]);
+        if (cf_paths) {
+            create_stream(cf_paths);
+            CFRelease(cf_paths);
         }
-        CFRelease(cf_paths);
     }
 
     void watch::event_update(const char* paths[], const FSEventStreamEventFlags flags[], size_t n) noexcept {
         const bee::lock_guard guard(m_mutex);
+        const bool was_empty = m_notify.empty();
         for (size_t i = 0; i < n; ++i) {
+            if (m_loop && (flags[i] & kFSEventStreamEventFlagMustScanSubDirs)) {
+                enqueue(notify::flag::rescan, {});
+                break;
+            }
             const char* path = paths[i];
             if (!m_recursive && path[0] != '\0' && strchr(path + 1, '/') != NULL) {
                 continue;
             }
             if (flags[i] & (kFSEventStreamEventFlagItemCreated | kFSEventStreamEventFlagItemRemoved | kFSEventStreamEventFlagItemRenamed)) {
-                m_notify.emplace(notify::flag::rename, path);
+                enqueue(notify::flag::rename, path);
             } else if (flags[i] & (kFSEventStreamEventFlagItemFinderInfoMod | kFSEventStreamEventFlagItemModified | kFSEventStreamEventFlagItemInodeMetaMod | kFSEventStreamEventFlagItemChangeOwner | kFSEventStreamEventFlagItemXattrMod)) {
-                m_notify.emplace(notify::flag::modify, path);
+                enqueue(notify::flag::modify, path);
             }
         }
+        if (m_loop && was_empty && !m_notify.empty()) m_signal.set();
     }
 
-    std::optional<notify> watch::select() noexcept {
-        const bee::lock_guard guard(m_mutex);
-        if (m_notify.empty()) {
-            return std::nullopt;
-        }
-        auto n = m_notify.front();
-        m_notify.pop();
-        return n;
+    bool watch::arm() noexcept {
+        return m_stream && m_loop->associate(m_signal, m_id);
     }
 }

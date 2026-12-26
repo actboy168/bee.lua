@@ -1,3 +1,5 @@
+#include "lua_async.h"
+
 #include <bee/async/async.h>
 #include <bee/async/read_buf.h>
 #include <bee/async/write_buf.h>
@@ -14,6 +16,8 @@
 #include <bee/utility/dynarray.h>
 #include <bee/utility/span.h>
 
+#include <chrono>
+
 namespace bee::lua_socket {
     net::fd_t& newfd(lua_State* L, net::fd_t fd);
     net::fd_t& checkfd(lua_State* L, int idx);
@@ -23,8 +27,12 @@ namespace bee::lua_socket {
 
 namespace bee::lua_async {
 
+    // Lua poll requests use only the low 32 bits. io_uring keeps 56 bits.
+    static constexpr uint64_t source_tag = uint64_t(1) << 55;
+
     struct lua_async {
         std::unique_ptr<async::async> handle;
+        std::unique_ptr<flatmap<uint64_t, event_source*>> sources;
         luaref refs = nullptr;
         int i = 0;
         int n = 0;
@@ -32,10 +40,87 @@ namespace bee::lua_async {
         dynarray<async::io_completion> completions;
         lua_async(size_t max_completions)
             : completions(max_completions) {}
+        // A previous iterator can still contain notifications whose owners
+        // have closed. Only mark a source ready when Lua consumes its event.
+        bool available(bool deliver) {
+            if (!sources) return i < n;
+            while (i < n) {
+                auto& c = completions[i];
+                if ((c.op != async::async_op::fd_poll && c.op != async::async_op::event) || !(c.request_id & source_tag)) return true;
+                if (auto* source = sources->find(c.request_id)) {
+                    c.op = async::async_op::event;
+                    if (deliver) (*source)->ready = true;
+                    return true;
+                }
+                ++i;
+            }
+            return false;
+        }
+        void stop_sources() noexcept {
+            if (!sources) return;
+            for (auto [id, s] : *sources) {
+                s->m_owner = nullptr;
+                s->stop();
+            }
+            sources.reset();
+        }
         ~lua_async() {
+            stop_sources();
             if (refs) luaref_close(refs);
         }
     };
+
+    // Both normal events and native sources keep their token in uservalue 2.
+    static void push_events(lua_State* L, int idx) {
+        if (lua_getiuservalue(L, idx, 2) != LUA_TNIL) return;
+        lua_pop(L, 1);
+        lua_newtable(L);
+        lua_pushvalue(L, -1);
+        lua_setiuservalue(L, idx, 2);
+    }
+
+    event_source::~event_source() {
+        if (m_owner) m_owner->sources->erase(m_id);
+    }
+
+    async::async* event_source::bind(lua_State* L, int loop, int self, int token) {
+        loop     = lua_absindex(L, loop);
+        self     = lua_absindex(L, self);
+        token    = lua_absindex(L, token);
+        auto& as = lua::checkudata<lua_async>(L, loop);
+        if (as.completions.empty() || as.next_event >= static_cast<lua_Integer>(source_tag - 1)) return nullptr;
+        if (!as.sources) as.sources = std::make_unique<flatmap<uint64_t, event_source*>>();
+        m_id    = source_tag | static_cast<uint64_t>(++as.next_event);
+        m_owner = &as;
+        as.sources->insert(m_id, this);
+        lua_pushvalue(L, loop);
+        lua_setiuservalue(L, self, 1);
+        push_events(L, loop);
+        lua_createtable(L, 2, 0);
+        lua_pushvalue(L, token);
+        lua_rawseti(L, -2, 1);
+        lua_pushvalue(L, self);
+        lua_rawseti(L, -2, 2);
+        lua_rawseti(L, -2, static_cast<lua_Integer>(m_id));
+        lua_pop(L, 1);
+        return as.handle.get();
+    }
+
+    void event_source::close(lua_State* L, int self) {
+        self = lua_absindex(L, self);
+        if (m_owner) {
+            m_owner->sources->erase(m_id);
+            m_owner = nullptr;
+            stop();
+            lua_getiuservalue(L, self, 1);
+            lua_getiuservalue(L, -1, 2);
+            lua_pushnil(L);
+            lua_rawseti(L, -2, static_cast<lua_Integer>(m_id));
+            lua_pop(L, 2);
+        }
+        lua_pushnil(L);
+        lua_setiuservalue(L, self, 1);
+    }
 
     static file_handle::value_type tofilefd(lua_State* L, int idx) {
         luaL_Stream* p = lua::tofile(L, idx);
@@ -162,7 +247,7 @@ namespace bee::lua_async {
     static int async_completions(lua_State* L) {
         auto& as = *(lua_async*)lua_touserdata(L, lua_upvalueindex(1));
     again:
-        if (as.i >= as.n) return 0;
+        if (!as.available(true)) return 0;
 
         auto& c = as.completions[as.i++];
         if (c.op == async::async_op::event) {
@@ -373,25 +458,35 @@ namespace bee::lua_async {
         return 1;
     }
 
-    static int async_poll(lua_State* L) {
+    static int next_batch(lua_State* L, int timeout) {
         auto& as = lua::checkudata<lua_async>(L, 1);
-        if (as.i >= as.n && !as.completions.empty()) {
-            as.i = 0;
-            as.n = as.handle->poll(as.completions);
+        if (!as.completions.empty() && !as.available(false)) {
+            using namespace std::chrono;
+            const auto deadline = as.sources && timeout > 0 ? steady_clock::now() + milliseconds(timeout) : steady_clock::time_point {};
+            for (;;) {
+                as.i = 0;
+                as.n = timeout == 0 ? as.handle->poll(as.completions) : as.handle->wait(as.completions, timeout);
+                if (!as.sources || as.available(false) || as.n < 0 || (timeout == 0 && as.n == 0)) break;
+
+                // The kernel can return only a cancellation acknowledgement.
+                // Skip it without restarting the caller's timeout.
+                if (timeout > 0) {
+                    const auto left = ceil<milliseconds>(deadline - steady_clock::now()).count();
+                    if (left <= 0) break;
+                    timeout = static_cast<int>(left);
+                }
+            }
         }
         lua_getiuservalue(L, 1, 1);
         return 1;
     }
 
+    static int async_poll(lua_State* L) {
+        return next_batch(L, 0);
+    }
+
     static int async_wait(lua_State* L) {
-        auto& as    = lua::checkudata<lua_async>(L, 1);
-        int timeout = lua::optinteger<int, -1>(L, 2);
-        if (as.i >= as.n && !as.completions.empty()) {
-            as.i = 0;
-            as.n = as.handle->wait(as.completions, timeout);
-        }
-        lua_getiuservalue(L, 1, 1);
-        return 1;
+        return next_batch(L, lua::optinteger<int, -1>(L, 2));
     }
 
     static int event_create(lua_State* L) {
@@ -413,19 +508,14 @@ namespace bee::lua_async {
     static int async_associate(lua_State* L) {
         if (auto* ev = test_event(L, 2)) {
             auto& as = lua::checkudata<lua_async>(L, 1);
-            if (as.next_event == LUA_MAXINTEGER || !as.handle->associate(*ev, as.next_event + 1)) {
+            if (as.next_event >= static_cast<lua_Integer>(source_tag - 1) || !as.handle->associate(*ev, as.next_event + 1)) {
                 lua_pushboolean(L, 0);
                 return 1;
             }
             const auto id = ++as.next_event;
             // Keep both directions on the loop so tokens may refer back to it.
             lua_settop(L, 3);
-            if (lua_getiuservalue(L, 1, 2) == LUA_TNIL) {
-                lua_pop(L, 1);
-                lua_newtable(L);
-                lua_pushvalue(L, -1);
-                lua_setiuservalue(L, 1, 2);
-            }
+            push_events(L, 1);
             lua_pushvalue(L, 2);
             lua_pushinteger(L, id);
             lua_rawset(L, -3);
@@ -491,6 +581,7 @@ namespace bee::lua_async {
     static void stop_loop(lua_State* L, int idx) {
         auto& as = lua::checkudata<lua_async>(L, idx);
         if (lua_getiuservalue(L, idx, pending_buffers) == LUA_TNIL) return;
+        as.stop_sources();
 #if defined(_WIN32)
         // Closing the completion port does not cancel a socket's outstanding
         // I/O. Keep the buffers alive until IOCP has returned every request.

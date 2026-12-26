@@ -72,6 +72,20 @@ GUID guid_acceptex = WSAID_ACCEPTEX;
         CancelIoEx(reinterpret_cast<HANDLE>(fd), nullptr);
     }
 
+    // Sockets and regular files use key 0. User events use a null OVERLAPPED.
+    static constexpr ULONG_PTR native_key = 1;
+
+    bool async::associate_native(HANDLE handle) noexcept {
+        return CreateIoCompletionPort(handle, m_iocp, native_key, 0) == m_iocp;
+    }
+
+    bool async::finish_native(const OVERLAPPED_ENTRY& entry, io_completion& out) noexcept {
+        auto* op = static_cast<native_request*>(entry.lpOverlapped);
+        --m_native_pending;
+        DWORD error = op->Internal ? RtlNtStatusToDosError(static_cast<NTSTATUS>(op->Internal)) : ERROR_SUCCESS;
+        return op->finish(op, entry.dwNumberOfBytesTransferred, error, out);
+    }
+
     bool async::associate(net::fd_t fd) {
         auto* h = reinterpret_cast<HANDLE>(fd);
         if (CreateIoCompletionPort(h, static_cast<HANDLE>(m_iocp), 0, 0) != m_iocp) {
@@ -445,7 +459,9 @@ GUID guid_acceptex = WSAID_ACCEPTEX;
             if (!GetQueuedCompletionStatusEx(m_iocp, entries.data(), max, &n, timeout, FALSE)) return 0;
             int count = 0;
             for (ULONG i = 0; i < n; ++i) {
-                if (entries[i].lpOverlapped) {
+                if (entries[i].lpOverlapped && entries[i].lpCompletionKey == native_key) {
+                    if (finish_native(entries[i], completions[count])) ++count;
+                } else if (entries[i].lpOverlapped) {
                     completions[count++] = make_completion(entries[i]);
                 } else if (complete_event(entries[i].lpCompletionKey, completions[count])) {
                     ++count;
@@ -468,11 +484,17 @@ GUID guid_acceptex = WSAID_ACCEPTEX;
         static constexpr ULONG kDrainBatch = 64;
         OVERLAPPED_ENTRY entries[kDrainBatch];
         for (;;) {
+            // Every source has already detached and requested cancellation.
             ULONG count = 0;
-            BOOL ok     = GetQueuedCompletionStatusEx(static_cast<HANDLE>(m_iocp), entries, kDrainBatch, &count, 0, FALSE);
-            if (!ok || count == 0) break;
+            const DWORD timeout = m_native_pending ? INFINITE : 0;
+            if (!GetQueuedCompletionStatusEx(m_iocp, entries, kDrainBatch, &count, timeout, FALSE)) break;
             for (ULONG i = 0; i < count; ++i) {
                 if (!entries[i].lpOverlapped) continue;
+                if (entries[i].lpCompletionKey == native_key) {
+                    io_completion ignored;
+                    finish_native(entries[i], ignored);
+                    continue;
+                }
                 std::unique_ptr<async::overlapped_ext> ext(
                     reinterpret_cast<async::overlapped_ext*>(entries[i].lpOverlapped)
                 );

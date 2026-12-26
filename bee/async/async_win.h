@@ -47,6 +47,14 @@ namespace bee::async {
         std::pair<file_handle, bool> associate_file(file_handle::value_type fd);
         void cancel(net::fd_t fd);
 
+        // For persistent operations whose storage belongs to the source.
+        // The source must keep each request alive through its completion.
+        struct native_request : OVERLAPPED {
+            bool (*finish)(native_request*, DWORD bytes, DWORD error, io_completion& out) noexcept;
+        };
+        bool associate_native(HANDLE handle) noexcept;
+        void submitted_native() noexcept { ++m_native_pending; }
+
         struct overlapped_ext {
             // OVERLAPPED must be first so we can cast between the two.
             unsigned char overlapped[32];  // sizeof(OVERLAPPED) == 32 on x64 (static_assert below)
@@ -69,6 +77,8 @@ namespace bee::async {
         };
 
     private:
+        bool finish_native(const OVERLAPPED_ENTRY& entry, io_completion& out) noexcept;
+        size_t m_native_pending = 0;
         int drain(const span<io_completion>& completions, DWORD timeout);
         bool complete_event(uintptr_t key, io_completion& out) noexcept;
         void close_events() noexcept;

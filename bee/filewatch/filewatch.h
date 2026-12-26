@@ -1,12 +1,16 @@
 #pragma once
 
+#include <bee/async/event.h>
+
 #include <functional>
 #include <optional>
 #include <queue>
 #include <string>
+#include <utility>
 
 #if defined(_WIN32)
-#    include <list>
+#    include <memory>
+#    include <vector>
 #elif defined(__APPLE__)
 #    include <CoreServices/CoreServices.h>
 
@@ -18,8 +22,6 @@
 #    error unsupport platform
 #endif
 
-struct lua_State;
-
 namespace bee::filewatch {
     class task;
 
@@ -27,13 +29,16 @@ namespace bee::filewatch {
         enum class flag {
             modify,
             rename,
+            rescan,
         };
         flag flags;
         std::string path;
-        notify(const flag& flags, const std::string& path) noexcept
+        notify(flag flags, std::string path) noexcept
             : flags(flags)
-            , path(path) {}
+            , path(std::move(path)) {}
     };
+
+    using batch = std::queue<notify>;
 
     class watch {
     public:
@@ -47,19 +52,27 @@ namespace bee::filewatch {
 
         watch() noexcept;
         ~watch() noexcept;
+        watch(const watch&)            = delete;
+        watch& operator=(const watch&) = delete;
         void stop() noexcept;
         void add(const string_type& path) noexcept;
         void set_recursive(bool enable) noexcept;
         bool set_follow_symlinks(bool enable) noexcept;
         bool set_filter(filter f = DefaultFilter) noexcept;
         std::optional<notify> select() noexcept;
+        bool listen(async::async& loop, uint64_t id, const string_type& path) noexcept;
+        bool changes(batch& out) noexcept;
 #if defined(__APPLE__)
         void event_update(const char* paths[], const FSEventStreamEventFlags flags[], size_t n) noexcept;
 #endif
 
     private:
+        void enqueue(notify::flag flags, std::string path) noexcept;
+        void poll() noexcept;
+        bool arm() noexcept;
 #if defined(_WIN32)
-        bool event_update(task& task) noexcept;
+        friend class task;
+        void event_update(task& task, size_t bytes, unsigned long error) noexcept;
 #elif defined(__APPLE__)
         bool create_stream(CFArrayRef cf_paths) noexcept;
         void destroy_stream() noexcept;
@@ -69,11 +82,14 @@ namespace bee::filewatch {
 #endif
 
     private:
-        std::queue<notify> m_notify;
+        batch m_notify;
         bool m_recursive = true;
+        async::async* m_loop = nullptr;
+        uint64_t m_id        = 0;
 #if defined(_WIN32)
-        std::list<task> m_tasks;
+        std::vector<std::unique_ptr<task>> m_tasks;
 #elif defined(__APPLE__)
+        async::event m_signal;
         bee::mutex m_mutex;
         std::set<std::string> m_paths;
         FSEventStreamRef m_stream;

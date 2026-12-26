@@ -1,36 +1,30 @@
+#include <bee/async/async.h>
 #include <bee/filewatch/filewatch.h>
 #include <bee/nonstd/filesystem.h>
-#include <bee/nonstd/unreachable.h>
-#include <poll.h>
+#include <cerrno>
 #include <sys/inotify.h>
 #include <unistd.h>
 
-#include <cassert>
 #include <cstddef>
 #include <functional>
 
 namespace bee::filewatch {
     watch::watch() noexcept
-        : m_notify()
-        , m_fd_path()
-        , m_inotify_fd(inotify_init1(IN_NONBLOCK | IN_CLOEXEC)) {
-        assert(m_inotify_fd != -1);
-    }
+        : m_inotify_fd(inotify_init1(IN_NONBLOCK | IN_CLOEXEC)) {}
 
     watch::~watch() noexcept {
         stop();
     }
 
     void watch::stop() noexcept {
+        if (m_loop && m_inotify_fd != -1) m_loop->cancel(m_inotify_fd);
+        m_loop = nullptr;
         if (m_inotify_fd == -1) {
             return;
         }
-        for (auto& [desc, _] : m_fd_path) {
-            (void)_;
-            inotify_rm_watch(m_inotify_fd, desc);
-        }
-        m_fd_path.clear();
+        // Closing the inotify instance removes all watches in one syscall.
         close(m_inotify_fd);
+        m_fd_path.clear();
         m_inotify_fd = -1;
     }
 
@@ -49,13 +43,8 @@ namespace bee::filewatch {
                 return;
             }
         }
-        int desc = inotify_add_watch(m_inotify_fd, path.c_str(), IN_ALL_EVENTS);
-        if (desc != -1) {
-            const auto& emplace_result = m_fd_path.emplace(std::make_pair(desc, path.string()));
-            if (!emplace_result.second) {
-                return;
-            }
-        }
+        int desc = inotify_add_watch(m_inotify_fd, path.c_str(), IN_CREATE | IN_DELETE | IN_MOVED_FROM | IN_MOVED_TO | IN_MOVE_SELF | IN_DELETE_SELF | IN_ATTRIB | IN_CLOSE_WRITE | IN_MODIFY);
+        if (desc == -1 || !m_fd_path.emplace(desc, path.string()).second) return;
         if (!m_recursive) {
             return;
         }
@@ -87,18 +76,23 @@ namespace bee::filewatch {
     void watch::event_update(void* e) noexcept {
         inotify_event* event = (inotify_event*)e;
         if (event->mask & IN_Q_OVERFLOW) {
-            // TODO?
+            enqueue(notify::flag::rescan, {});
+            return;
         }
 
-        auto filename = m_fd_path[event->wd];
+        auto it = m_fd_path.find(event->wd);
+        if (it == m_fd_path.end()) return;
+        const bool new_dir = m_recursive && (event->mask & IN_ISDIR) && (event->mask & (IN_CREATE | IN_MOVED_TO));
+        auto filename      = it->second;
         if (event->len > 1) {
             filename += "/";
-            filename += std::string(event->name);
+            filename += event->name;
         }
+        if (new_dir) add(filename);
         if (event->mask & (IN_CREATE | IN_DELETE | IN_MOVED_FROM | IN_MOVED_TO)) {
-            m_notify.emplace(notify::flag::rename, filename);
+            enqueue(notify::flag::rename, std::move(filename));
         } else if (event->mask & (IN_MOVE_SELF | IN_ATTRIB | IN_CLOSE_WRITE | IN_MODIFY)) {
-            m_notify.emplace(notify::flag::modify, filename);
+            enqueue(notify::flag::modify, std::move(filename));
         }
 
         if (event->mask & (IN_IGNORED | IN_DELETE_SELF)) {
@@ -108,41 +102,27 @@ namespace bee::filewatch {
             inotify_rm_watch(m_inotify_fd, event->wd);
             m_fd_path.erase(event->wd);
         }
-        if (m_recursive && (event->mask & IN_ISDIR) && (event->mask & IN_CREATE)) {
-            add(filename);
+    }
+
+    void watch::poll() noexcept {
+        if (m_inotify_fd < 0) return;
+        alignas(inotify_event) std::byte buf[16 * 1024];
+        ssize_t n;
+        do {
+            n = read(m_inotify_fd, buf, sizeof buf);
+        } while (n < 0 && errno == EINTR);
+        if (n < 0) {
+            if (errno != EAGAIN && errno != EWOULDBLOCK) enqueue(notify::flag::rescan, {});
+            return;
+        }
+        for (std::byte* p = buf; p < buf + n;) {
+            auto* event = reinterpret_cast<inotify_event*>(p);
+            event_update(event);
+            p += sizeof(*event) + event->len;
         }
     }
 
-    std::optional<notify> watch::select() noexcept {
-        do {
-            if (m_inotify_fd == -1) {
-                break;
-            }
-
-            struct pollfd pfd_read;
-            pfd_read.fd     = m_inotify_fd;
-            pfd_read.events = POLLIN;
-            if (poll(&pfd_read, 1, 0) != 1) {
-                break;
-            }
-
-            std::byte buf[4096];
-            ssize_t n = read(m_inotify_fd, buf, sizeof buf);
-            if (n == 0 || n == -1) {
-                break;
-            }
-            for (std::byte* p = buf; p < buf + n;) {
-                auto event = (struct inotify_event*)p;
-                event_update(event);
-                p += sizeof(*event) + event->len;
-            }
-        } while (false);
-
-        if (m_notify.empty()) {
-            return std::nullopt;
-        }
-        auto msg = m_notify.front();
-        m_notify.pop();
-        return msg;
+    bool watch::arm() noexcept {
+        return !m_fd_path.empty() && m_loop->submit_poll(m_inotify_fd, m_id);
     }
 }
