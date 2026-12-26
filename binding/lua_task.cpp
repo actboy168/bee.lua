@@ -48,6 +48,8 @@ namespace bee::lua_task {
         const bool use_main_thread = type == LUA_TNIL || lua_toboolean(L, -1);
         lua_pop(L, 1);
         auto *sched = lua::tolightud<task::scheduler *>(L, 1);
+        if (!use_main_thread && sched->has_main_service())
+            return luaL_error(L, "A main service requires use_main_thread");
         auto &root  = sched->create_root(L);
         if (!sched->logs.start()) {
             lua::push_crt_error(L, "Create log thread fail", errno);
@@ -59,6 +61,25 @@ namespace bee::lua_task {
         }
         lua_pushinteger(L, sched->started() ? 0 : 1);
         return 1;
+    }
+
+    static bool
+    has_main_service(lua_State *L) {
+        const int top = lua_gettop(L);
+        bool main = false;
+        if (lua_getfield(L, 1, "bootstrap") == LUA_TTABLE) {
+            for (int i = 1; lua_rawgeti(L, -1, i) == LUA_TTABLE; ++i) {
+                lua_getfield(L, -1, "main_thread");
+                if (lua_toboolean(L, -1)) {
+                    if (main)
+                        luaL_error(L, "Only one service can run on the main thread");
+                    main = true;
+                }
+                lua_pop(L, 2);
+            }
+        }
+        lua_settop(L, top);
+        return main;
     }
 
     static int
@@ -93,6 +114,7 @@ namespace bee::lua_task {
             return luaL_error(L, ".service_source should be a string");
         }
         const auto source = lua::checkstrview(L, -1);
+        const bool main = has_main_service(L);
         if (!bee::net::socket::initialize()) {
             lua::push_net_error(L, "Init socket fail");
             return lua_error(L);
@@ -102,7 +124,7 @@ namespace bee::lua_task {
         lua_pushcfunction(L, run_scheduler);
         bool allocation_failed = false;
         try {
-            task::scheduler sched(static_cast<int>(n), source, chunkname);
+            task::scheduler sched(static_cast<int>(n), main, source, chunkname);
             lua_pushlightuserdata(L, &sched);
             lua_pushvalue(L, 1);
             if (lua_pcall(L, 2, 1, 0) == LUA_OK)

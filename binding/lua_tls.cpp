@@ -63,10 +63,36 @@ namespace bee::lua_tls {
         return s.handshake(L, lua_isnoneornil(L, 2) ? std::string_view {} : lua::checkstrview(L, 2));
     }
 
+    static int decrypt(lua_State* L) {
+        return lua::toudata<session>(L, 1).read(L, lua::checkstrview(L, 2));
+    }
+
     static int read(lua_State* L) {
         auto& s = check_session(L);
         luaL_argcheck(L, s.finished, 1, "handshake is not finished");
-        return s.read(L, lua::checkstrview(L, 2));
+        luaL_checktype(L, 2, LUA_TSTRING);
+        if (s.eof) {
+            lua_pushliteral(L, "");
+        } else {
+            lua_pushcfunction(L, decrypt);
+            lua_pushvalue(L, 1);
+            lua_pushvalue(L, 2);
+            if (lua_pcall(L, 2, 1, 0) != LUA_OK) {
+                // A failed read can still produce a fatal alert for the peer.
+                if (!s.flush(L))
+                    return lua_error(L);
+                lua_pushnil(L);
+                lua_insert(L, -3);
+                return 3;
+            }
+        }
+        const int out = s.flush(L);
+        if (!s.eof)
+            return 1 + out;
+        if (!out)
+            lua_pushnil(L);
+        lua_pushboolean(L, 1);
+        return 3;
     }
 
     static int write(lua_State* L) {

@@ -42,6 +42,7 @@ namespace bee::lua_tls {
     struct session {
         SSL* ssl      = nullptr;
         bool finished = false;
+        bool eof      = false;
 
         ~session() {
             close();
@@ -126,7 +127,21 @@ namespace bee::lua_tls {
                 const auto n = SSL_read(ssl, p, LUAL_BUFFERSIZE);
                 if (n <= 0) {
                     const int err = SSL_get_error(ssl, n);
-                    if (err == SSL_ERROR_WANT_READ || err == SSL_ERROR_ZERO_RETURN)
+                    if (err == SSL_ERROR_ZERO_RETURN) {
+                        eof = true;
+                        break;
+                    }
+                    if (err == SSL_ERROR_WANT_READ) {
+#if defined(SSL_KEY_UPDATE_NONE) && !defined(LIBRESSL_VERSION_NUMBER)
+                        // Send a requested TLS 1.3 KeyUpdate even on a receive-only stream.
+                        if (SSL_get_key_update_type(ssl) == SSL_KEY_UPDATE_NOT_REQUESTED) {
+                            if (SSL_key_update(ssl, SSL_KEY_UPDATE_NOT_REQUESTED) != 1 || SSL_do_handshake(ssl) != 1)
+                                return fail(L, "TLS KeyUpdate");
+                        }
+#endif
+                        break;
+                    }
+                    if (err == SSL_ERROR_WANT_WRITE && BIO_pending(SSL_get_wbio(ssl)))
                         break;
                     return fail(L, "SSL_read");
                 }

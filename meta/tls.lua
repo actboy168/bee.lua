@@ -13,7 +13,7 @@ local session = {}
 ---@return bee.tls.context
 function tls.newctx() end
 
----从 PEM 文件加载服务端证书和私钥。
+---从 PEM 文件加载服务端证书和私钥，证书文件以叶子证书开头，后接中间证书。
 ---Windows 上 Schannel 可能无法使用临时私钥创建服务端凭据。
 ---@param certfile string
 ---@param keyfile string
@@ -36,7 +36,9 @@ function session:finished() end
 
 ---解密收到的字节，记录尚不完整时返回空串。可用空串读取握手后剩余的数据。
 ---@param input string
----@return string
+---@return string? plaintext 需要发送致命告警时返回 nil。
+---@return string? output 读取产生的 TLS 记录，发送后用空串继续读取。失败时为错误信息。
+---@return boolean|string|nil eof 收到 close_notify 时为 true，失败时为待发送的告警。
 function session:read(input) end
 
 ---@param data string

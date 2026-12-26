@@ -4,6 +4,13 @@ local socket <const> = require "socket"
 local http <const> = require "httpc"
 local host <const> = "127.0.0.1"
 
+local role <const>, endpoint <const> = ...
+if role == "pooled" then
+    assert(http.request("GET", endpoint, "/idle") == 200)
+    http.clear_pool()
+    return
+end
+
 local listener <close> = assert(socket.listen("tcp", host, 0))
 local address <const> = host .. ":" .. listener.port
 local group <const> = task.async()
@@ -43,20 +50,23 @@ group:fork(function()
     assert(conn:read() == nil)
 end)
 
-local writer <const> = http.request_stream_body("PUT", address, "/upload", {}, nil, #data)
+-- Reuse the same output table across all three request APIs.
+local headers <const> = { ["content-length"] = "1" }
+local writer <const> = http.request_stream_body("PUT", address, "/upload", headers, nil, #data)
 writer:write(data)
 local status <const>, result <const> = writer:finish()
-assert(status == 200 and result == "ok")
-local headers <const> = {}
+assert(status == 200 and result == "ok" and headers["content-length"] == "2")
 local lines <const> = http.request_stream_response("GET", address, "/lines", headers)
 writer:close() -- the connection now belongs to lines
 assert(lines.status == 200 and lines.header == headers)
+assert(headers["content-length"] == nil and headers["transfer-encoding"] == "chunked")
 assert(lines:readline() == "a")
 assert(lines:readline() == "")
 assert(lines:readline() == "last")
 assert(lines:readline() == nil and headers["x-end"] == "yes")
-local _, empty <const> = http.request("HEAD", address, "/head")
-assert(empty == "")
+local _, empty <const> = http.request("HEAD", address, "/head", headers)
+assert(empty == "" and headers["content-length"] == "100")
+assert(headers["transfer-encoding"] == nil and headers["x-end"] == nil)
 local _, body <const> = http.request("GET", address, "/chunked")
 assert(body == "abcde")
 assert(http.request("GET", address, "/empty") == 204)
@@ -73,11 +83,57 @@ assert(partial:read(3) == "abc")
 partial:close()
 group:wait()
 
+-- The server waits for the reader to close before finishing the body.
+group:fork(function()
+    local conn <close> = assert(listener:accept())
+    assert(request(conn, "POST", "/stream") == 3 and conn:read(3) == "abc")
+    assert(conn:write("HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\nxyz"))
+    assert(conn:read() == nil)
+end)
+local upload <close> = http.request_stream_body("POST", address, "/stream", headers, nil, 3)
+upload:write("abc")
+local stream <close> = upload:response()
+upload:close()
+assert(stream.status == 200 and stream.header == headers and headers["content-length"] == "9")
+assert(stream:read(3) == "xyz")
+assert(not pcall(upload.finish, upload))
+stream:close()
+group:wait()
+
+-- The writer still owns the connection while waiting for the status line.
+group:fork(function()
+    local conn <close> = assert(listener:accept())
+    assert(request(conn, "POST", "/cancel") == 0)
+    assert(conn:read() == nil)
+end)
+local pending <close> = http.request_stream_body("POST", address, "/cancel", nil, nil, 0)
+group:fork(pending.close, pending)
+local received <const>, reason <const> = pcall(pending.response, pending)
+assert(not received and tostring(reason):find("Missing HTTP status line", 1, true), tostring(reason))
+group:wait()
+
 local function serve(path, reply)
     local conn <close> = assert(listener:accept())
     request(conn, "GET", path)
     assert(conn:write(reply))
 end
+group:fork(serve, "/fold", "HTTP/1.1 200 OK\r\nX-A: foo\r\n  bar\r\n\tbaz\r\nX-B: one\r\nX-B: two\r\n\t three\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+local folded <const> = {}
+assert(http.request("GET", address, "/fold", folded) == 200)
+assert(folded["x-a"] == "foo bar baz")
+assert(folded["x-b"][1] == "one" and folded["x-b"][2] == "two three")
+group:wait()
+
+-- Explicitly clearing the child's pool closes its idle connection.
+group:fork(function()
+    local conn <close> = assert(listener:accept())
+    request(conn, "GET", "/idle")
+    assert(conn:write("HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"))
+    assert(conn:read() == nil)
+end)
+task.spawn("httpc", "pooled", address)
+group:wait()
+
 group:fork(serve, "/truncated", "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nabc")
 assert(not pcall(http.request, "GET", address, "/truncated"))
 group:wait()
@@ -88,11 +144,15 @@ group:wait()
 
 -- The peer closes its idle end without sending Connection: close.
 group:fork(serve, "/stale", "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
-assert(http.request("GET", address, "/stale") == 200)
+assert(http.request("GET", address, "/stale", headers) == 200)
+assert(headers["content-length"] == "2")
 group:wait()
 
 group:fork(serve, "/eof", "HTTP/1.0 200 OK\r\n\r\nuntil EOF")
-local response <close> = http.request_stream_response("GET", address, "/eof")
+-- The stale connection fails once. Only the caller starts a new request.
+assert(not pcall(http.request_stream_response, "GET", address, "/eof"))
+local response <close> = http.request_stream_response("GET", address, "/eof", headers)
+assert(headers["content-length"] == nil)
 local parts <const> = {}
 for part in response do
     parts[#parts + 1] = part
@@ -100,15 +160,26 @@ end
 assert(table.concat(parts) == "until EOF")
 group:wait()
 
--- A malformed reply on a pooled connection must fail without replaying the POST.
+-- The server processed the POST but closed before replying. The next
+-- connection must start with the caller's GET, never a replay of the POST.
 group:fork(function()
     local conn <close> = assert(listener:accept())
-    listener:close()
     request(conn, "GET", "/reuse")
     assert(conn:write("HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"))
-    request(conn, "POST", "/bad")
-    assert(conn:write("HTTP/1.1 200 OK\r\nbad header\r\n\r\n"))
+    assert(request(conn, "POST", "/order") == 2)
+    assert(conn:read(2) == "42")
+    conn:close()
+
+    local next_conn <close> = assert(listener:accept())
+    listener:close()
+    request(next_conn, "GET", "/reuse")
+    assert(next_conn:write("HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"))
+    request(next_conn, "POST", "/bad")
+    assert(next_conn:write("HTTP/1.1 200 OK\r\nbad header\r\n\r\n"))
 end)
+assert(http.request("GET", address, "/reuse") == 200)
+local posted <const>, reason <const> = pcall(http.request, "POST", address, "/order", nil, nil, "42")
+assert(not posted and tostring(reason):find("Missing HTTP status line", 1, true))
 assert(http.request("GET", address, "/reuse") == 200)
 local ok <const>, err <const> = pcall(http.request, "POST", address, "/bad")
 assert(not ok and tostring(err):find("Invalid HTTP response header", 1, true))

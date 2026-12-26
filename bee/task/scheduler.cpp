@@ -22,12 +22,13 @@ namespace bee::task {
         return true;
     }
 
-    scheduler::scheduler(int n, std::string_view source, const char *chunkname)
-        : workers_(n)
+    scheduler::scheduler(int n, bool main, std::string_view source, const char *chunkname)
+        : workers_(n + main)
+        , worker_count_(n)
         , scan_end_(n)
         , service_source(source)
         , service_chunkname(chunkname) {
-        for (int i = 0; i < n; ++i) {
+        for (int i = 0; i < n + main; ++i) {
             workers_[i].sched     = this;
             workers_[i].worker_id = i;
         }
@@ -41,9 +42,17 @@ namespace bee::task {
     }
 
     void
+    scheduler::enqueue(service &s) {
+        if (s.main_thread)
+            main_ready_ = s.id;
+        else
+            ready_.push(s.id);
+    }
+
+    void
     scheduler::wakeup_service(service &s) {
         if (s.wakeup())
-            ready_.push(s.id);
+            enqueue(s);
     }
 
     void
@@ -109,8 +118,19 @@ namespace bee::task {
     // Return all sender credits before delivering any messages in this batch.
     bool
     scheduler::dispatch_completed(worker_states &states) {
-        std::array<service *, kMaxWorker> jobs;
-        auto end     = jobs.begin();
+        std::array<service *, kMaxWorker + 1> jobs;
+        auto end = jobs.begin();
+        const auto collect = [&](worker_thread &worker) {
+            worker.state.store(worker_state::idle, std::memory_order_relaxed);
+            const auto id = worker.job;
+            auto *s       = services.find(id);
+            if (id.value == kServiceIdRoot && s->status() == service_status::exiting)
+                return false;
+            if (auto from = std::exchange(s->request.consumed, {}))
+                services.release_credit(from);
+            *end++ = s;
+            return true;
+        };
         int next_end = 0;
         for (int i = 0; i < scan_end_; ++i) {
             auto &worker     = workers_[i];
@@ -128,18 +148,15 @@ namespace bee::task {
             }
             // A completed slot becomes idle in this same dispatch.
             states.idle[i] = true;
-            if (state != worker_state::done)
-                continue;
-            worker.state.store(worker_state::idle, std::memory_order_relaxed);
-            const auto id = worker.job;
-            auto *s       = services.find(id);
-            if (id.value == kServiceIdRoot && s->status() == service_status::exiting)
+            if (state == worker_state::done && !collect(worker))
                 return false;
-            if (auto from = std::exchange(s->request.consumed, {}))
-                services.release_credit(from);
-            *end++ = s;
         }
         scan_end_ = next_end;
+        if (has_main_service()) {
+            auto &main = workers_[worker_count_];
+            if (main.state.load(std::memory_order_acquire) == worker_state::done)
+                collect(main);
+        }
 
         for (auto it = jobs.begin(); it != end; ++it) {
             auto &s           = **it;
@@ -150,7 +167,7 @@ namespace bee::task {
                 services.retire(s, timers);
                 while (auto *caller = services.fail_next_call(s))
                     wakeup_service(*caller);
-                ready_.push(s.id);
+                enqueue(s);
             } else if (status == service_status::dead) {
                 services.erase(s);
             } else {
@@ -160,7 +177,7 @@ namespace bee::task {
                 if (!resume && !s.has_message())
                     s.mark_idle();
                 else
-                    ready_.push(s.id);
+                    enqueue(s);
             }
         }
         return startup_ == message_type::request || (started() && services.has_foreground());
@@ -219,21 +236,34 @@ namespace bee::task {
                 }
             }
         }
-        // Another scheduler may already have given us a job before we took the lock.
-        const bool assigned = states.ready[owner.worker_id];
-        const auto keep     = assigned ? 0u : 1u;
+        const auto notify = [&](worker_thread &worker) {
+            if (worker.worker_id == waiter)
+                timers.notify();
+            else
+                worker.trigger.notify();
+        };
+        if (main_ready_) {
+            auto &main = workers_[worker_count_];
+            const bool parked = main.parked();
+            main.job = std::exchange(main_ready_, {});
+            main.state.store(worker_state::ready, std::memory_order_release);
+            if (parked && &owner != &main)
+                notify(main);
+        }
+        // The main worker still dispatches ordinary work, but cannot claim it.
+        const bool on_main  = owner.worker_id == worker_count_;
+        const bool assigned = !on_main && states.ready[owner.worker_id];
+        const auto keep     = on_main || assigned ? 0u : 1u;
         for (int i = 0; i < worker_count() && ready_.size() > keep; ++i) {
             if (i == owner.worker_id || states.ready[i] || states.running[i])
                 continue;
             auto &worker = workers_[i];
             assign_next(worker);
-            if (!states.idle[i]) {
-                if (i == waiter)
-                    timers.notify();
-                else
-                    worker.trigger.notify();
-            }
+            if (!states.idle[i])
+                notify(worker);
         }
+        if (on_main)
+            return owner.ready();
         if (assigned || assign_next(owner))
             return true;
         // The timer waiter dispatches due work without stealing.

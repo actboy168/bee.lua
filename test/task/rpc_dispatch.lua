@@ -42,6 +42,16 @@ elseif ... == "server" then
         error("expected handler failure")
     end
 
+    function S.group_error()
+        local group <const> = task.async()
+        group:fork(error, "ratio 10:30: bad", 0)
+        group:wait()
+    end
+
+    function S.forward_error(addr)
+        task.call(addr, "group_error")
+    end
+
     function S.wait_for_release(id)
         local gate <const> = {}
         pending[id] = gate
@@ -114,6 +124,14 @@ local function spawn()
     return task.spawn("rpc_dispatch", "server")
 end
 local a <const>, b <const>, dead <const> = spawn(), spawn(), spawn()
+
+do
+    local ok <const>, err <const> = pcall(task.call, a, "forward_error", b)
+    local message <const> = tostring(err)
+    assert(not ok and message:find("ratio 10:30: bad", 1, true), message)
+    local _, count <const> = message:gsub("%( service:%d+ %)", "")
+    assert(count == 2 and message:find("service:" .. a) and message:find("service:" .. b), message)
+end
 
 -- Failed serialization must leave the outbox and the async group usable.
 local group <const> = task.async()

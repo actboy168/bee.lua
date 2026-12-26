@@ -6,6 +6,26 @@ local host <const> = "127.0.0.1"
 local listener <const> = assert(socket.listen("tcp", host, 0))
 local client <const> = assert(socket.connect("tcp", host, listener.port))
 local peer <const> = assert(listener:accept())
+
+-- A client can end its request with FIN and still receive the reply.
+do
+    local fd <close> = assert(require("bee.socket").create("tcp"))
+    assert(fd:connect(host, listener.port) ~= nil)
+    local conn <close> = assert(listener:accept())
+    assert(fd:status())
+    assert(fd:send("?") == 1)
+    assert(fd:shutdown("w"))
+    assert(conn:read(2) == nil)
+    assert(conn:read() == "?")
+    assert(conn:read() == nil)
+    assert(conn:write("!"))
+    conn:close()
+    local select <const> = require "bee.select"
+    local poll <close> = select.create()
+    assert(poll:event_add(fd, select.SELECT_READ))
+    assert(poll:wait(5000)())
+    assert(fd:recv(1) == "!")
+end
 listener:close()
 
 -- A blocked read still permits a write on the same connection.
@@ -47,4 +67,57 @@ assert(client:read(4) == nil)
 assert(client:read() == "end")
 assert(client:read() == nil)
 client:close()
+
+-- Drive the TLS record boundary independently of the platform's trust store.
+local tls_listener <close> = assert(socket.listen("tcp", host, 0))
+local session <const> = {}
+function session:handshake(data)
+    if not data then return "H" end
+    assert(data == "S")
+    self.ready = true
+end
+function session:finished()
+    return self.ready
+end
+function session:read(data)
+    if not self.ack then
+        self.ack = true
+        return "", "A"
+    end
+    if data == "K" then return "", "R" end
+    if data == "F" then return "end", nil, true end
+    assert(data == "")
+    return ""
+end
+function session:close()
+    self.closed = true
+end
+package.loaded["bee.tls"] = {
+    newctx = function() return {} end,
+    newtls = function() return session end,
+}
+group:fork(function()
+    local conn <close> = assert(tls_listener:accept())
+    assert(conn:read(1) == "H")
+    assert(conn:write("S"))
+    assert(conn:read(1) == "A")
+    assert(conn:write("K"))
+    assert(conn:read(1) == "R")
+    assert(conn:write("F"))
+    -- The TCP connection stays open until the client sees TLS EOF.
+    assert(conn:read() == nil)
+end)
+local tls_client <const> = assert(socket.connect("tls", host, tls_listener.port))
+assert(tls_client:read(4) == nil)
+assert(tls_client:read() == "end")
+assert(tls_client:read() == nil)
+tls_client:close()
+group:wait()
+
+session.closed = false
+function session:handshake()
+    error("handshake sentinel")
+end
+local failed <const>, reason <const> = socket.connect("tls", host, tls_listener.port)
+assert(not failed and reason:find("handshake sentinel", 1, true) and session.closed)
 io.write("socket: OK\n")

@@ -123,29 +123,32 @@ do
 		end
 		local source <const> = "@" .. message:sub(1, first - 1)
 		local line <const> = tonumber(message:sub(first + 1, last - 2))
-		local text <const> = message:sub(last + 1)
 		local depth = level or 0
 		while true do
 			local info <const> = debug.getinfo(co, depth, "Sl")
 			if not info then
-				return text, level
+				return message, level
 			end
 			if info.what ~= "C" and info.source == source and info.currentline == line then
-				return text, depth
+				return message:sub(last + 1), depth
 			end
 			depth = depth + 1
 		end
 	end
 
-	-- A forwarded error already contains the stack from the callee.
+	local marker <const> = ("\t( service:%d )"):format(native.id)
+
+	-- A local rethrow already has this service's stack. Keep remote frames.
 	function capture_error(co, err, level)
 		co = co or coroutine_running()
 		if type(err) ~= "table" then
 			local message
 			message, level = error_location(co, tostring(err), level)
 			err = { message, "stack traceback:", level = level }
+		elseif err[#err - 1] == marker then
+			return err
 		end
-		err[#err + 1] = ("\t( service:%d )"):format(native.id)
+		err[#err + 1] = marker
 		err[#err + 1] = format_traceback(co, level or err.level)
 		return setmetatable(err, error_mt)
 	end
@@ -566,7 +569,7 @@ function task.addservice(path)
 end
 
 -- Ordinary bootstrap entries run in the foreground. Other children inherit.
-local function spawn(entry, name, ...)
+local function spawn(name, item, ...)
 	assert(type(name) == "string", "Missing service name")
 	local path <const>, err <const> = searchpath(name, service_path)
 	if not path then
@@ -580,14 +583,14 @@ local function spawn(entry, name, ...)
 		path = path,
 		args = table.pack(...),
 		lua_path = package.path,
-	}, entry)
+	}, item and not item.unique, item and item.main_thread)
 	outgoing = true
 	wait_reply(address, session)
 	return address
 end
 
 function task.spawn(name, ...)
-	return spawn(false, name, ...)
+	return spawn(name, nil, ...)
 end
 
 function task.queryservice(name)
@@ -621,9 +624,9 @@ do
 		error(("module '%s' not found:%s"):format(name, msg), 3)
 	end
 
-	local function finish_loading(entry)
+	local function finish_loading(entry, err)
 		loading[entry.name] = nil
-		task.wakeup(entry, entry.result)
+		task.wakeup(entry, entry.result, err)
 	end
 
 	local loading_mt <const> = { __close = finish_loading }
@@ -655,11 +658,11 @@ do
 		if main then
 			return original_require(name)
 		end
-		local entry <close>, shared <const> = start_loading(name, co)
+		local entry <close>, shared <const>, err <const> = start_loading(name, co)
 		if not entry then
 			-- A later require may already be reloading a false result.
 			if shared == nil then
-				error(("require %q failed"):format(name), 2)
+				error(err, 0)
 			end
 			return shared
 		end
@@ -722,7 +725,7 @@ local function init_root(config)
 	local names <const> = {}
 
 	local function start_unique(name, key, ...)
-		local ok <const>, address <const> = pcall(task.spawn, name, ...)
+		local ok <const>, address <const> = pcall(spawn, name, key.starting, ...)
 		if not ok or not task.service_exists(address) then
 			names[name] = nil
 			local err <const> = ok and ("Service %s(%d) exited before registration."):format(name, address) or address
@@ -733,7 +736,7 @@ local function init_root(config)
 		task.wakeup(key, address)
 	end
 
-	local function unique(name, create, ...)
+	local function unique(name, item, ...)
 		assert(type(name) == "string", "Missing service name")
 		local entry = names[name]
 		if type(entry) == "number" then
@@ -746,27 +749,28 @@ local function init_root(config)
 			entry = {}
 			names[name] = entry
 		end
-		if create and not entry.starting then
-			entry.starting = true
+		if item and not entry.starting then
+			entry.starting = item
 			enqueue(nil, start_unique, name, entry, ...)
 		end
 		return task.wait(entry)
 	end
 
+	local on_demand <const> = { unique = true }
 	task.dispatch {
 		uniqueservice = function(name, ...)
-			return unique(name, true, ...)
+			return unique(name, on_demand, ...)
 		end,
 		queryservice = function(name)
-			return unique(name, false)
+			return unique(name)
 		end,
 	}
 
 	for _, item in ipairs(config.bootstrap) do
 		if item.unique then
-			unique(item.name, true, unpack_args(item.args))
+			unique(item.name, item, unpack_args(item.args))
 		else
-			spawn(true, item.name, unpack_args(item.args))
+			spawn(item.name, item, unpack_args(item.args))
 		end
 	end
 end

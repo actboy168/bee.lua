@@ -1,13 +1,9 @@
-local task = require "bee.task"
+local task <const> = require "bee.task"
 
-local S = {}
+local S <const> = { quit = task.quit }
 local count = 0
 
 function S.ping(x)
-    return x
-end
-
-function S.echo(x)
     return x
 end
 
@@ -31,10 +27,6 @@ function S.busy(iters)
         x = (x * 1664525 + 1013904223) & 0x7fffffff
     end
     return x
-end
-
-function S.quit()
-    task.quit()
 end
 
 return S

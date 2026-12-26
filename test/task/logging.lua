@@ -47,7 +47,7 @@ local function produce(workers, count, numbered)
 end
 
 if mode == "benchmark" then
-    -- benchmark/task/run.lua redirects stdout to the null device.
+    -- The benchmark redirects stdout to the null device.
     io.stderr:write(("%.6f\n"):format(produce(tonumber(k), tonumber(n), false)))
     return
 elseif mode == "broken" then

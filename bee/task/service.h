@@ -52,6 +52,7 @@ namespace bee::task {
     class service {
     public:
         const service_id id;
+        bool main_thread = false;
         // The scheduler and worker hand off the request and VM via ready/done.
         service_request request;
 

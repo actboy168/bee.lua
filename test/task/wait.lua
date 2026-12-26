@@ -117,7 +117,7 @@ local loads = 0
 package.preload.wait_test = function()
     loads = loads + 1
     task.wait(gate)
-    if loads == 1 then error("load failed") end
+    if loads == 1 then error("loader sentinel") end
     return module
 end
 for round = 1, 2 do
@@ -133,7 +133,8 @@ for round = 1, 2 do
     for i = 1, 4 do
         local result <const> = results[i]
         if round == 1 then
-            assert(not result[1] and tostring(result[2]):find("fail", 1, true))
+            assert(not result[1] and result[2] == results[1][2])
+            assert(result[2]:find("loader sentinel", 1, true))
         else
             assert(result[1] and result[2] == module)
         end

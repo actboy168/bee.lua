@@ -1,6 +1,7 @@
 -- Run with build/bin/bootstrap test/task/main.lua test/task/worker_wakeup.lua
 local task <const> = require "bee.task"
 
+task.addservice("test/benchmark")
 local target <const> = task.spawn "bench_worker"
 local clients <const> = {}
 for i = 1, 8 do clients[i] = task.spawn "bench_worker" end

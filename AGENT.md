@@ -73,7 +73,7 @@ Lua 用户代码
 
 - **`binding/`** — 每个模块对应一个 `lua_*.cpp`，负责注册 Lua 模块、类型转换和 userdata 生命周期管理。
 
-- **`lualib/`** — Lua 服务运行时 `service.lua`、连接接口 `socket.lua` 和 HTTP 客户端 `httpc.lua`。网络服务入口在 `service/network.lua`，见 [docs/task.md](docs/task.md)。
+- **`lualib/`** — Lua 服务运行时 `service.lua`、连接接口 `socket.lua` 和 HTTP 客户端 `httpc.lua`。网络服务入口在 `lualib/service/network.lua`。
 
 - **`compile/`** — 用 Lua 编写的构建配置。`common.lua` 包含编译器标志和 Lua 版本选择；`make.lua` 是入口。
 

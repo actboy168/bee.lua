@@ -69,7 +69,7 @@ if not lm.notest then
     local tests = {}
     local fs = require "bee.filesystem"
     local rootdir = fs.path(lm.workdir)
-    for _, dir in ipairs { "test", "lualib", "service", "benchmark/task" } do
+    for _, dir in ipairs { "test", "lualib" } do
         for file in fs.pairs_r(rootdir / dir) do
             if file:extension() == ".lua" then
                 tests[#tests+1] = fs.relative(file, rootdir):lexically_normal():string()

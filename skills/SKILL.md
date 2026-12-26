@@ -35,7 +35,7 @@ Lua 扩展库，为 Lua 5.4 / 5.5 提供系统级原生绑定。
 | `bee.epoll` | `meta/epoll.lua` | epoll 风格多路复用（Windows 走 IOCP） |
 | `bee.async` | `meta/async.lua` | 异步 I/O（IOCP / io_uring / GCD） |
 | `bee.filewatch` | `meta/filewatch.lua` | 文件监控 |
-| `bee.task` | `meta/task.lua` | 多线程 Lua 服务、RPC、协程和定时器。详见 `docs/task.md` 和 `test/task/` |
+| `bee.task` | `meta/task.lua` | 多线程 Lua 服务、RPC、协程和定时器。用例见 `test/task/` |
 | `bee.thread` | `meta/thread.lua` | 线程 |
 | `bee.channel` | `meta/channel.lua` | 线程间通信 |
 | `bee.subprocess` | `meta/subprocess.lua` | 子进程与管道 |

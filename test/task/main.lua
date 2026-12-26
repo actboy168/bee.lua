@@ -4,7 +4,7 @@ package.path = "lualib/?.lua;" .. package.path
 local script <const> = require("bee.filesystem").path(assert(arg[1], "Missing script path"))
 local code <const> = task.run {
     worker = 6, -- The flow-control test needs five workers to make progress.
-    service_path = "service/?.lua;" .. (script:parent_path() / "?.lua"):string() .. ";benchmark/task/?.lua",
+    service_path = "lualib/service/?.lua;" .. (script:parent_path() / "?.lua"):string(),
     bootstrap = {
         { name = script:stem():string(), args = arg },
     },

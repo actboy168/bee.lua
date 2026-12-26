@@ -27,14 +27,19 @@ local function close_fd(s)
     s.fd:close()
 end
 
+local function finish_read(s)
+    s.eof = true
+    task.wakeup(s.rb)
+end
+
 local function close_stream(s)
     if s.closed then
         return
     end
     s.closed = true
     if s.rb then
-        task.wakeup(s.rb)
-        -- 收到 EOF 时若仍有在途写，等 OP_WRITE 再关闭底层连接。
+        finish_read(s)
+        -- 读失败时若仍有在途写，等 OP_WRITE 再关闭底层连接。
         if s.wb:buffered() > 0 then
             return
         end
@@ -43,13 +48,16 @@ local function close_stream(s)
 end
 
 local function submit_read(s)
-    if not s.closed and s.rb:submit() == nil then
+    if not s.eof and s.rb:submit() == nil then
         close_stream(s)
     end
 end
 
-local function on_read(s, bytes)
-    if not bytes or bytes == 0 then
+local function on_read(s, status)
+    if status == async.CLOSE then
+        -- 对端仅关闭了写方向，仍可向它发送数据。
+        finish_read(s)
+    elseif status ~= SUCCESS then
         close_stream(s)
     elseif not task.wakeup(s.rb) then
         submit_read(s)
@@ -74,7 +82,7 @@ local function poll()
     -- 等待 I/O 完成事件，最多 10ms（避免永久阻塞 worker 线程）
     for op, udata, st, data in asfd:wait(10) do
         if op == OP_READ then
-            on_read(udata, st == SUCCESS and data or nil)
+            on_read(udata, st)
         elseif op == OP_WRITE then
             if udata.closed then
                 close_fd(udata)
@@ -201,7 +209,7 @@ function S.read(h)
         local data <const> = rb:read()
         -- 业务服务消费这一批时，下一批可以继续填充环形缓冲区。
         submit_read(s)
-        if data or s.closed then
+        if data or s.eof then
             return data
         end
         task.wait(rb)

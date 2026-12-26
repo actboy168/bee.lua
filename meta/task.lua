@@ -2,12 +2,13 @@
 
 ---@class bee.task.entry
 ---@field name string 服务名称
+---@field main_thread? boolean 让调用 task.run 的线程专门运行本服务。最多指定一个，需启用 use_main_thread
 ---@field unique? boolean 由 root 按名字创建或复用后台服务
 ---@field args? any[] 传给服务入口的参数，带 nil 时使用 table.pack(...)
 
 ---@class bee.task.config
----@field worker? integer worker 总数，0 或省略时按 CPU 数量选择
----@field use_main_thread? boolean 默认 true，调用 task.run 的线程占用一个 worker 名额。设为 false 时另建全部 worker，调用线程等待结束
+---@field worker? integer 普通 worker 数量，0 或省略时按 CPU 数量选择
+---@field use_main_thread? boolean 默认 true，未指定主线程服务时调用线程参与普通调度。设为 false 时调用线程等待结束
 ---@field service_source? string 自定义运行时的 Lua 源码或字节码，默认从宿主 package.path 查找 service.lua
 ---@field service_chunkname? string 运行时调试名称，默认为 @service.lua
 ---@field initfunc? string 接收服务文件路径和 Lua 搜索路径，返回入口函数的 Lua 代码，默认用 loadfile
@@ -23,7 +24,7 @@
 ---@class bee.task
 ---@field id integer 当前服务地址
 ---@field name string 当前服务名称
----@field worker_count integer 实际调度线程数
+---@field worker_count integer 普通 worker 数量，不含专门运行主线程服务的线程
 local task = {}
 
 ---启动服务调度器并等待结束。仅在宿主 VM 中可用。

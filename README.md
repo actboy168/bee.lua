@@ -38,8 +38,6 @@ Lua runtime and toolset
 
 ## Documentation
 
-See the [bee.task guide](docs/task.md) for service startup, message passing, scheduling and the `socket` and `httpc` modules. Run `luamake test -v task` after building to test the module.
-
 Lua API: see [`meta/`](meta) (LuaLS annotations, authoritative for signatures) and [`test/`](test) (behavior contract).
 Usage guide and conventions: see [`skills/SKILL.md`](skills/SKILL.md). AI coding agents should read it before working on `require "bee.*"` code in this repo.
 

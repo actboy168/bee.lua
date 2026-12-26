@@ -263,7 +263,7 @@ assert(role == "creation")
 task.send(1, "hold")
 wait("ready", task.sleep)
 task.addservice("test/task/service")
-task.addlualib("benchmark/task")
+task.addlualib("test/benchmark")
 assert(require("bench_worker").ping(42) == 42)
 package.loaded.bench_worker = "private"
 task.call(older, "check")

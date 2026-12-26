@@ -38,12 +38,12 @@ namespace bee::lua_tls {
     // SecureTransport requires a SecIdentity. Keep the imported key out of the user's login keychain.
     struct identity {
         SecKeychainRef keychain = nullptr;
-        SecIdentityRef value    = nullptr;
+        CFMutableArrayRef chain = nullptr;
         char dir[64]            = "/tmp/bee-tls-XXXXXX";
 
         ~identity() {
-            if (value)
-                CFRelease(value);
+            if (chain)
+                CFRelease(chain);
             if (keychain) {
                 SecKeychainDelete(keychain);
                 CFRelease(keychain);
@@ -73,8 +73,17 @@ namespace bee::lua_tls {
             status           = import_pem(keychain, cert, kSecItemTypeCertificate, &certs);
             if (status == noErr) {
                 if (certs && CFArrayGetCount(certs)) {
-                    auto leaf = static_cast<SecCertificateRef>(const_cast<void*>(CFArrayGetValueAtIndex(certs, 0)));
-                    status    = SecIdentityCreateWithCertificate(keychain, leaf, &value);
+                    auto leaf         = static_cast<SecCertificateRef>(const_cast<void*>(CFArrayGetValueAtIndex(certs, 0)));
+                    SecIdentityRef id = nullptr;
+                    status            = SecIdentityCreateWithCertificate(keychain, leaf, &id);
+                    if (status == noErr) {
+                        chain = CFArrayCreateMutableCopy(nullptr, 0, certs);
+                        if (chain)
+                            CFArraySetValueAtIndex(chain, 0, id);
+                        else
+                            status = errSecAllocate;
+                        CFRelease(id);
+                    }
                 } else {
                     status = errSecDecode;
                 }
@@ -111,6 +120,7 @@ namespace bee::lua_tls {
         std::string input, output;
         size_t offset = 0;
         bool finished = false;
+        bool eof      = false;
 
         ~session() {
             close();
@@ -153,11 +163,7 @@ namespace bee::lua_tls {
             check(L, "SSLSetProtocolVersionMin", SSLSetProtocolVersionMin(ssl, kTLSProtocol12));
             if (server) {
                 luaL_argcheck(L, ctx.cert, 2, "missing server certificate");
-                const void* id    = ctx.cert->value;
-                auto certs        = CFArrayCreate(nullptr, &id, 1, &kCFTypeArrayCallBacks);
-                const auto status = SSLSetCertificate(ssl, certs);
-                CFRelease(certs);
-                check(L, "SSLSetCertificate", status);
+                check(L, "SSLSetCertificate", SSLSetCertificate(ssl, ctx.cert->chain));
             } else if (host) {
                 check(L, "SSLSetPeerDomainName", SSLSetPeerDomainName(ssl, host, std::strlen(host)));
             }
@@ -195,7 +201,11 @@ namespace bee::lua_tls {
                 size_t n          = 0;
                 const auto status = SSLRead(ssl, luaL_prepbuffer(&b), LUAL_BUFFERSIZE, &n);
                 luaL_addsize(&b, n);
-                if (status == errSSLWouldBlock || status == errSSLClosedGraceful)
+                if (status == errSSLClosedGraceful) {
+                    eof = true;
+                    break;
+                }
+                if (status == errSSLWouldBlock)
                     break;
                 check(L, "SSLRead", status);
                 if (!n)

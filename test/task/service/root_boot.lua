@@ -23,6 +23,10 @@ if case == "defaults" then
         { name = "startup_args", args = { "query" } },
     }
     assert(boot.run(config) == 0)
+    -- One ordinary worker still services RPCs when the caller runs the unique service.
+    config.worker = 1
+    config.bootstrap[1].main_thread = true
+    assert(boot.run(config) == 0)
     print("defaults OK")
     return
 end
@@ -136,6 +140,9 @@ elseif case == "rollback" then
     rejected({ worker = "2" }, "worker")
     rejected({ worker = 1.5 }, "worker")
     rejected({ use_main_thread = 0, bootstrap = {} }, "use_main_thread")
+    local ui <const> = { name = "ui", main_thread = true }
+    rejected({ use_main_thread = false, bootstrap = { ui } }, "use_main_thread")
+    rejected({ bootstrap = { ui, ui } }, "Only one service")
     rejected({}, "bootstrap")
     rejected({ service_source = false }, "service_source")
     rejected({ service_chunkname = 42 }, "service_chunkname")

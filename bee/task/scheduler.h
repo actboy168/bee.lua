@@ -78,16 +78,19 @@ namespace bee::task {
         };
 
         bee::dynarray<worker_thread> workers_;
-        // Under dispatch_lock_, workers at or beyond scan_end_ are parked.
-        // Only assign_next can give them work.
+        // When reserved, the caller occupies the slot after the ordinary workers.
+        const int worker_count_;
+        // Under dispatch_lock_, ordinary workers at or beyond scan_end_ are parked.
+        // Only the scheduler can give them work.
         int scan_end_;
         ready_queue ready_;
         std::atomic<int> waiter_ { kNoWorker };
         bee::spinlock dispatch_lock_;
         message_type startup_ = message_type::request;
+        service_id main_ready_ {};
 
     public:
-        scheduler(int n, std::string_view source, const char *chunkname);
+        scheduler(int n, bool main, std::string_view source, const char *chunkname);
 
         // The host keeps the configuration on top of its Lua stack.
         service &create_root(lua_State *L);
@@ -97,7 +100,10 @@ namespace bee::task {
             return startup_ == message_type::empty_response || startup_ == message_type::response;
         }
         int worker_count() const noexcept {
-            return static_cast<int>(workers_.size());
+            return worker_count_;
+        }
+        bool has_main_service() const noexcept {
+            return workers_.size() > static_cast<std::size_t>(worker_count_);
         }
         bool set_event(service &s, async::event &ev) noexcept;
 
@@ -109,6 +115,7 @@ namespace bee::task {
         service_pool services;
 
     private:
+        void enqueue(service &s);
         void wakeup_service(service &s);
         void dispatch_message(service &from);
         bool dispatch_operation(service &caller);

@@ -99,8 +99,31 @@ function socket.stream(readchunk)
 	return stream
 end
 
+-- TLS can produce control records while consuming input. Send them as-is
+-- before waiting for more bytes, including on the final handshake flight.
+local function decrypt(self, data)
+	local result = ""
+	repeat
+		local plain <const>, out <const>, eof <const> = self.tls:read(data)
+		if not plain then
+			local err <const>, alert <const> = out, eof
+			task.call(network, "write", self.handle, alert)
+			error(err, 0)
+		end
+		self.eof = eof
+		if out then
+			assert(task.call(network, "write", self.handle, out))
+		end
+		if #plain > 0 then
+			result = result == "" and plain or result .. plain
+		end
+		data = ""
+	until not out or eof or not self.handle
+	return result
+end
+
 local function receive(self)
-	while self.handle do
+	while self.handle and not self.eof do
 		local data <const> = task.call(network, "read", self.handle)
 		if not self.handle then
 			return nil
@@ -108,7 +131,7 @@ local function receive(self)
 		if not data or not self.tls then
 			return data
 		end
-		local plain <const> = self.tls:read(data)
+		local plain <const> = decrypt(self, data)
 		if #plain > 0 then
 			return plain
 		end
@@ -176,9 +199,10 @@ local function handshake(conn, host)
 	local tls <const> = require "bee.tls"
 	client_ctx = client_ctx or tls.newctx()
 	local ctx <const> = tls.newtls("client", client_ctx, host)
-	assert(conn:write(ctx:handshake()))
+	conn.tls = ctx
+	assert(task.call(network, "write", conn.handle, ctx:handshake()))
 	while not ctx:finished() do
-		local data <const> = assert(conn:read(), "TLS handshake interrupted")
+		local data <const> = assert(task.call(network, "read", conn.handle), "TLS handshake interrupted")
 		local ok <const>, out <const> = pcall(ctx.handshake, ctx, data)
 		if not ok then
 			local first <const> = data:byte()
@@ -188,11 +212,11 @@ local function handshake(conn, host)
 			error(out, 0)
 		end
 		if out then
-			assert(conn:write(out))
+			assert(task.call(network, "write", conn.handle, out))
 		end
 	end
 	-- 握手的最后一批密文里可能已有应用数据。
-	conn.tls, conn.data = ctx, ctx:read("")
+	conn.data = decrypt(conn, "")
 end
 
 function socket.connect(protocol, host, port)

@@ -1,27 +1,23 @@
-local task = require "bee.task"
+local task <const> = require "bee.task"
 local suite <const> = ...
-local time = require "bee.time"
-local platform = require "bee.platform"
+local time <const> = require "bee.time"
+local platform <const> = require "bee.platform"
+local now_ms <const> = time.monotonic
+local worker_count <const> = task.worker_count
 
 io.stdout:setvbuf "line"
 
-local function parse_args(...)
-    local opts = {}
-    local n = select("#", ...)
-    for i = 1, n do
-        local v = tostring((select(i, ...)))
-        local kv = v:match "^%-%-([^=]+)=(.+)$"
-        if kv then
-            local k, value = v:match "^%-%-([^=]+)=(.+)$"
-            opts[k] = value
-        elseif v:match "^%-%-" then
-            opts[v:sub(3)] = true
-        end
+local opts <const> = {}
+for i = 2, select("#", ...) do
+    local arg <const> = select(i, ...)
+    local key <const>, value <const> = arg:match "^%-%-([^=]+)=(.+)$"
+    if key then
+        opts[key] = value
+    elseif arg:match "^%-%-" then
+        opts[arg:sub(3)] = true
     end
-    return opts
 end
 
-local opts <const> = parse_args(select(2, ...))
 local json <const> = (opts.out or opts.baseline) and require "json"
 local quick <const> = opts.quick == true or opts.quick == "on"
 local scale <const> = tonumber(opts.scale) or (quick and 0.1 or 1)
@@ -31,15 +27,6 @@ local fail_fast <const> = opts["fail-fast"] == true or opts["fail-fast"] == "on"
 local function scaled(n)
     return math.max(1, math.floor(n * scale + 0.5))
 end
-
-local function now_ms()
-    return time.monotonic()
-end
-
--- timer 时间单位（ms）：当前 task 为 1，旧版 task 为 10，通过 --tick-ms 指定。
-local tick_ms <const> = tonumber(opts["tick-ms"]) or 1
-
-local worker_count <const> = task.worker_count
 
 local function git_commit()
     if not io.popen then
@@ -72,17 +59,7 @@ local function cleanup()
 end
 
 local function percentile(sorted, p)
-    local n = #sorted
-    if n == 0 then
-        return 0
-    end
-    local idx = math.ceil(p * n)
-    if idx < 1 then
-        idx = 1
-    elseif idx > n then
-        idx = n
-    end
-    return sorted[idx]
+    return sorted[math.ceil(p * #sorted)]
 end
 
 local function distribution(samples_us)
@@ -91,31 +68,22 @@ local function distribution(samples_us)
         p50_us = percentile(samples_us, 0.50),
         p95_us = percentile(samples_us, 0.95),
         p99_us = percentile(samples_us, 0.99),
-        max_us = samples_us[#samples_us] or 0,
+        max_us = samples_us[#samples_us],
     }
 end
 
--- Legacy cases use millisecond batch timings, including for their percentiles.
 local function summarize(samples_us, total_ops, elapsed_ms)
     local m <const> = distribution(samples_us)
     m.n = total_ops
     m.ops_per_sec = elapsed_ms > 0 and total_ops * 1000 / elapsed_ms or 0
-    m.mean_us = total_ops > 0 and elapsed_ms * 1000 / total_ops or 0
+    m.mean_us = elapsed_ms * 1000 / total_ops
     return m
 end
 
 local function record(id, metrics)
-    local row = { id = id, case = id:match "^[^:]+" }
-    for k, v in pairs(metrics) do
-        row[k] = v
-    end
-    return row
-end
-
-local function warmup_calls(target, n)
-    for i = 1, n do
-        task.call(target, "ping", i)
-    end
+    metrics.id = id
+    metrics.case = id:match "^[^:]+"
+    return metrics
 end
 
 local function measure_groups(groups, batch, fn)
@@ -137,15 +105,14 @@ end
 local cases = {}
 
 cases.rpc_latency = function()
-    local target = spawn "bench_worker"
-    warmup_calls(target, 200)
-    local groups = math.max(2, scaled(10))
-    local batch = quick and 1000 or 5000
-    local m <const> = measure_groups(groups, batch, function(n)
+    local target <const> = spawn "bench_worker"
+    local function ping(n)
         for i = 1, n do
             task.call(target, "ping", i)
         end
-    end)
+    end
+    ping(200)
+    local m <const> = measure_groups(math.max(2, scaled(10)), quick and 1000 or 5000, ping)
     return { record("rpc_latency", m) }
 end
 
@@ -274,12 +241,7 @@ cases.send_throughput = function()
             task.send(target, "oneway")
         end
         sent = sent + batch
-        local c = task.call(target, "get_count")
-        local deadline = now_ms() + 5000
-        while c < sent and now_ms() < deadline do
-            task.sleep(0)
-            c = task.call(target, "get_count")
-        end
+        local c <const> = task.call(target, "get_count")
         assert(c == sent, string.format("only %d/%d oneway messages arrived", c, sent))
     end
     local elapsed_ms = now_ms() - t0
@@ -301,11 +263,11 @@ cases.payload_sizes = function()
     for _, cfg in ipairs(sizes) do
         local payload = string.rep("x", cfg.size)
         for _ = 1, math.max(1, math.floor(cfg.n / 10)) do
-            assert(#task.call(target, "echo", payload) == cfg.size)
+            assert(#task.call(target, "ping", payload) == cfg.size)
         end
         local t0 = now_ms()
         for _ = 1, cfg.n do
-            local r = task.call(target, "echo", payload)
+            local r <const> = task.call(target, "ping", payload)
             assert(#r == cfg.size)
         end
         local elapsed_ms = now_ms() - t0
@@ -391,20 +353,16 @@ cases.parallel_tasks = function()
 end
 
 cases.timer_sleep = function()
-    -- 保持测试行为一致：每轮等价旧版 sleep(1 tick)=10ms，
-    -- 旧版 (tick_ms=10) 调用 sleep(1)，当前 (tick_ms=1) 调用 sleep(10)，n 固定。
-    local sleep_amount = math.max(1, math.floor(10 / tick_ms + 0.5))
-    local n = math.max(10, scaled(100))
-    local t0 = now_ms()
+    local delay_ms <const> = 10
+    local n <const> = math.max(10, scaled(100))
+    local t0 <const> = now_ms()
     for _ = 1, n do
-        task.sleep(sleep_amount)
+        task.sleep(delay_ms)
     end
-    local elapsed_ms = now_ms() - t0
-    local expected_ms = n * sleep_amount * tick_ms
+    local elapsed_ms <const> = now_ms() - t0
+    local expected_ms <const> = n * delay_ms
     return { record("timer_sleep", {
         n = n,
-        sleep_amount = sleep_amount,
-        tick_ms = tick_ms,
         expected_ms = expected_ms,
         actual_ms = elapsed_ms,
         mean_ms = elapsed_ms / n,
@@ -414,42 +372,31 @@ cases.timer_sleep = function()
 end
 
 cases.timer_timeout = function()
-    local n = scaled(200)
-    -- 保持实际超时时长一致：统一约 100ms，按当前 timer 单位换算 tick 数。
-    local delay = math.max(1, math.floor(100 / tick_ms + 0.5))
-    local delay_ms = delay * tick_ms
-    local pending = 0
-    local token = {}
-    local late = {}
+    local n <const> = scaled(200)
+    local delay_ms <const> = 100
+    local late <const> = {}
+    local sum = 0
     for _ = 1, n do
-        local t0 = now_ms()
-        pending = pending + 1
-        task.timeout(delay, function()
-            local actual = now_ms() - t0
-            late[#late + 1] = actual - delay_ms
-            pending = pending - 1
-            if pending == 0 then
-                task.wakeup(token, true)
+        local t0 <const> = now_ms()
+        task.timeout(delay_ms, function()
+            local delta <const> = now_ms() - t0 - delay_ms
+            late[#late + 1] = delta
+            sum = sum + delta
+            if #late == n then
+                task.wakeup(late)
             end
         end)
     end
-    task.wait(token)
+    task.wait(late)
     table.sort(late)
-    local mean = 0
-    for i = 1, #late do
-        mean = mean + late[i]
-    end
-    mean = #late > 0 and mean / #late or 0
     return { record("timer_timeout", {
         n = n,
-        delay_ticks = delay,
-        tick_ms = tick_ms,
         delay_ms = delay_ms,
-        late_mean_ms = mean,
+        late_mean_ms = sum / n,
         late_p50_ms = percentile(late, 0.50),
         late_p95_ms = percentile(late, 0.95),
         late_p99_ms = percentile(late, 0.99),
-        late_max_ms = late[#late] or 0,
+        late_max_ms = late[n],
     }) }
 end
 
@@ -539,7 +486,7 @@ cases.log_throughput = function()
     local m <const> = math.max(50000, scaled(400000))
     local start <const> = now_ms()
     local child <const> = assert(sp.spawn {
-        suite.launcher, suite.root .. "/test/task/logging.lua", "benchmark", tostring(k), tostring(m),
+        suite.launcher, "benchmark", tostring(k), tostring(m),
         stdout = false, stderr = true, hideWindow = true,
     })
     local report <const> = child.stderr:read "a"
@@ -575,83 +522,39 @@ local order <const> = {
     "network_echo",
 }
 
-local function selected(name)
-    if opts.only and opts.only ~= "on" then
-        local found = false
-        for item in tostring(opts.only):gmatch "[^,]+" do
-            if item == name then
-                found = true
-                break
-            end
-        end
-        if not found then
-            return false
-        end
+local function case_set(list)
+    if not list or list == "on" then
+        return
     end
-    if opts.skip and opts.skip ~= "on" then
-        for item in tostring(opts.skip):gmatch "[^,]+" do
-            if item == name then
-                return false
-            end
-        end
+    local names <const> = {}
+    for name in list:gmatch "[^,]+" do
+        names[name] = true
     end
-    return true
+    return names
 end
 
-local function median_or_first(values)
-    local nums = {}
-    local all_num = true
-    for i = 1, #values do
-        if type(values[i]) == "number" then
-            nums[i] = values[i]
-        else
-            all_num = false
-            break
-        end
-    end
-    if all_num and #nums > 0 then
-        table.sort(nums)
-        local mid = math.floor((#nums + 1) / 2)
-        return nums[mid]
-    end
-    return values[1]
-end
+local only <const> = case_set(opts.only)
+local skip <const> = case_set(opts.skip)
 
+-- Each case emits the same rows in the same order on every run.
 local function merge_repeats(runs)
-    local by_id = {}
-    local ids = {}
-    for _, rows in ipairs(runs) do
-        for _, row in ipairs(rows) do
-            if not by_id[row.id] then
-                by_id[row.id] = {}
-                ids[#ids + 1] = row.id
+    local rows <const> = runs[1]
+    local values <const> = {}
+    for i, row in ipairs(rows) do
+        if #runs > 1 then
+            for key, v in pairs(row) do
+                if type(v) == "number" then
+                    for j, run in ipairs(runs) do
+                        values[j] = run[i][key]
+                    end
+                    table.sort(values)
+                    row[key] = values[(#runs + 1) // 2]
+                end
             end
-            local bucket = by_id[row.id]
-            bucket[#bucket + 1] = row
         end
+        row.repeats = #runs
     end
-    local out = {}
-    for _, id in ipairs(ids) do
-        local bucket = by_id[id]
-        local merged = {}
-        local keys = {}
-        for _, row in ipairs(bucket) do
-            for k in pairs(row) do
-                keys[k] = true
-            end
-        end
-        for k in pairs(keys) do
-            local vals = {}
-            for _, row in ipairs(bucket) do
-                vals[#vals + 1] = row[k]
-            end
-            merged[k] = median_or_first(vals)
-        end
-        merged.id = id
-        merged.repeats = #bucket
-        out[#out + 1] = merged
-    end
-    return out
+    return rows
 end
 
 local function load_baseline(path)
@@ -673,13 +576,10 @@ local function load_baseline(path)
 end
 
 local function fmt(v)
-    if type(v) == "number" then
-        if v == math.floor(v) and math.abs(v) < 1e12 then
-            return string.format("%d", v)
-        end
-        return string.format("%.3f", v)
+    if math.tointeger(v) then
+        return string.format("%d", v)
     end
-    return tostring(v)
+    return string.format("%.3f", v)
 end
 
 local no_delta_keys <const> = {
@@ -693,14 +593,13 @@ local no_delta_keys <const> = {
     repeats = true,
     workers = true,
     iters = true,
-    tick_ms = true,
-    delay_ticks = true,
+    delay_ms = true,
 }
 
 local function print_row(row, base)
     local keys = {}
     for k, v in pairs(row) do
-        if k ~= "id" and type(v) == "number" then
+        if type(v) == "number" then
             keys[#keys + 1] = k
         end
     end
@@ -728,11 +627,11 @@ local function emit(row)
     if opts.out then out_lines[#out_lines + 1] = json.encode(row) end
 end
 
-io.write(string.format("bench env: os=%s arch=%s workers=%d commit=%s scale=%.2f repeats=%d tick_ms=%d timer=bee.time.monotonic\n",
-    tostring(platform.os), tostring(platform.Arch), worker_count, git_commit(), scale, repeats, tick_ms))
+io.write(string.format("bench env: os=%s arch=%s workers=%d commit=%s scale=%.2f repeats=%d\n",
+    platform.os, platform.Arch, worker_count, git_commit(), scale, repeats))
 
 for _, name in ipairs(order) do
-    if selected(name) then
+    if (not only or only[name]) and not (skip and skip[name]) then
         local runs = {}
         local err
         for round = 1, repeats do

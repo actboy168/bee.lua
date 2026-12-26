@@ -161,14 +161,14 @@ namespace bee::task {
     }
 
     static int
-    yield_operation(lua_State *L, service_op op, lua_KFunction next) {
+    yield_operation(lua_State *L, service_op op, lua_KFunction next, lua_KContext arg = 0) {
         if (!lua_isyieldable(L))
             return luaL_error(L, "Operation cannot yield");
         auto &request = context(L).self.request;
         assert(request.op == service_op::none);
         request.op = op;
         lua_pushboolean(L, 1);
-        return lua_yieldk(L, 1, 0, next);
+        return lua_yieldk(L, 1, arg, next);
     }
 
     static const char *
@@ -212,12 +212,13 @@ namespace bee::task {
     }
 
     static int
-    load_service(lua_State *L, int, lua_KContext) {
+    load_service(lua_State *L, int, lua_KContext main_thread) {
         const auto &ctx = context(L);
         const auto id   = ctx.self.request.target;
         if (!id)
             return luaL_error(L, "Cannot allocate service");
-        auto &child = *ctx.sched.services.find(id);
+        auto &child       = *ctx.sched.services.find(id);
+        child.main_thread = main_thread != 0;
         if (!child.init(ctx.sched, L)) {
             lua_pushfstring(L, "New service fail : %s", get_error_message(L));
             return yield_operation(L, service_op::rollback, rollback_service);
@@ -235,11 +236,13 @@ namespace bee::task {
         if (!session || !lua_isyieldable(L))
             return luaL_error(L, "Invalid service startup context");
         luaL_checktype(L, 2, LUA_TTABLE);
-        const bool entry = ctx.self.id.value == kServiceIdRoot && lua_toboolean(L, 3);
+        const bool root  = ctx.self.id.value == kServiceIdRoot;
+        const bool entry = root && lua_toboolean(L, 3);
+        const bool main  = root && ctx.sched.has_main_service() && lua_toboolean(L, 4);
         const auto op    = entry ? service_op::allocate_foreground : service_op::allocate;
         lua_settop(L, 2);
         prepare_init(L, ctx.self.request, ctx.self.id, session);
-        return yield_operation(L, op, load_service);
+        return yield_operation(L, op, load_service, main);
     }
 
     static int

@@ -104,8 +104,8 @@ namespace bee::task {
             worker.sched->worker_loop(worker);
         };
 
-        const std::size_t first = use_main_thread ? 1 : 0;
-        bee::dynarray<bee::thread_handle> threads(workers_.size() - first);
+        const std::size_t first = use_main_thread && !has_main_service() ? 1 : 0;
+        bee::dynarray<bee::thread_handle> threads(worker_count() - first);
         std::size_t created = 0;
         for (; created < threads.size(); ++created) {
             threads[created] = bee::thread_create(entrypoint, &workers_[created + first]);
@@ -129,7 +129,7 @@ namespace bee::task {
             }
         }
         if (!error && use_main_thread)
-            worker_loop(workers_[0]);
+            worker_loop(workers_[has_main_service() ? worker_count_ : 0]);
 
         for (std::size_t i = 0; i < created; ++i)
             bee::thread_wait(threads[i]);

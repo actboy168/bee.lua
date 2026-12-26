@@ -1,42 +1,17 @@
-local subprocess = require "bee.subprocess"
-local platform = require "bee.platform"
-local fs = require "bee.filesystem"
+local subprocess <const> = require "bee.subprocess"
+local platform <const> = require "bee.platform"
 
-local luaexe = fs.absolute(platform.os == "windows"
+local luaexe <const> = platform.os == "windows"
     and "./build/bin/bootstrap.exe"
-    or "./build/bin/bootstrap"):string()
+    or "./build/bin/bootstrap"
 
-local bench = false
-local bench_args = {}
-local test_args = {}
-for i, v in ipairs(arg) do
-    if v == "-bench" then
-        bench = true
-    elseif bench then
-        bench_args[#bench_args+1] = v
-    else
-        test_args[#test_args+1] = v
-    end
-end
+local process <const> = assert(subprocess.spawn {
+    luaexe, "test/test.lua", arg,
+    stdout = io.stdout,
+    stderr = "stdout",
+})
 
-local process
-if bench then
-    process = assert(subprocess.spawn {
-        luaexe,
-        "bench.lua", bench_args,
-        stdout = io.stdout,
-        stderr = "stdout",
-        cwd = "benchmark"
-    })
-else
-    process = assert(subprocess.spawn {
-        luaexe, "test/test.lua", test_args,
-        stdout = io.stdout,
-        stderr = "stdout",
-    })
-end
-
-local code = process:wait()
+local code <const> = process:wait()
 if code ~= 0 then
     os.exit(code, true)
 end

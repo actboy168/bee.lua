@@ -48,8 +48,15 @@ local function read_headers(conn, header, limit)
 			return
 		end
 		limit = limit - #line - 2
-		if line:byte() == 9 and name then
-			header[name] = header[name] .. line:sub(2)
+		if line:find("^[ \t]") then
+			assert(name, "Invalid HTTP response header")
+			local suffix <const> = line:gsub("^[ \t]+", " ")
+			local previous <const> = header[name]
+			if type(previous) == "table" then
+				previous[#previous] = previous[#previous] .. suffix
+			else
+				header[name] = previous .. suffix
+			end
 		else
 			local key <const>, value <const> = line:match("^([^:]+):%s*(.-)%s*$")
 			name = assert(key, "Invalid HTTP response header"):lower()
@@ -65,21 +72,20 @@ local function read_headers(conn, header, limit)
 	end
 end
 
-local function response_head(conn, method, header)
-	header = header or {}
-	local version, code
+local function response_head(conn, method)
+	local version, code, header
 	repeat
 		local line <const> = conn:readline("\r\n", HEADER_LIMIT - 2)
 		if not line then
 			-- readline 在 EOF 时会保留不足一行的字节。
 			assert(not code and not conn:read(), "Incomplete HTTP response")
-			return nil
+			error("Missing HTTP status line", 0)
 		end
 		version, code = line:match("^HTTP/(%d+%.%d+)%s+(%d%d%d)")
 		code = assert(tonumber(code), "Invalid HTTP status line")
-		local interim <const> = code < 200 and code ~= 101
-		read_headers(conn, interim and {} or header, HEADER_LIMIT - #line - 2)
-	until not interim
+		header = {}
+		read_headers(conn, header, HEADER_LIMIT - #line - 2)
+	until code >= 200 or code == 101
 
 	local connection <const> = header.connection
 	local keep <const> = version == "1.1" or has_token(connection, "keep%-alive")
@@ -177,7 +183,7 @@ local function close(self, err)
 end
 
 local function release(self)
-	if not self.key then
+	if not self.key or self.conn.eof then
 		return close(self)
 	end
 	local conns <const> = pool[self.key] or {}
@@ -224,9 +230,15 @@ function response:readline()
 end
 
 local function read_response(conn, key, method, recvheader)
-	local resp <const> = response_head(conn, method, recvheader)
-	if not resp then
-		return nil, "Missing HTTP status line"
+	local resp <const> = response_head(conn, method)
+	if recvheader then
+		for name in next, recvheader do
+			recvheader[name] = nil
+		end
+		for name, value in pairs(resp.header) do
+			recvheader[name] = value
+		end
+		resp.header = recvheader
 	end
 	resp.key = resp.keepalive and key
 	if resp.remaining == 0 then
@@ -260,28 +272,25 @@ function writer:write(data)
 	end
 end
 
-function writer:finish()
+function writer:response()
 	assert(self.conn, "Request already closed")
 	if self.remaining ~= 0 then
 		close(self)
 		error("Incomplete request body")
 	end
-	local resp <const>, err <const> = checked(self, read_response, self.conn, self.key, self.method, self.recvheader)
-	if not resp then
-		close(self)
-		error(err)
-	end
+	local resp <const> = checked(self, read_response, self.conn, self.key, self.method, self.recvheader)
 	self.conn = nil
-	return read_all(resp)
+	return resp
+end
+
+function writer:finish()
+	return read_all(self:response())
 end
 
 local function begin(conn, key, head, method, recvheader, content, length)
-	local ok, err = conn:write(head)
-	if ok and content then
-		ok, err = conn:write(content)
-	end
-	if not ok then
-		return nil, err
+	assert(conn:write(head))
+	if content then
+		assert(conn:write(content))
 	end
 	if length then
 		return setmetatable({
@@ -295,24 +304,16 @@ local function request(method, hostname, url, recvheader, header, content, lengt
 	local protocol <const>, addr <const>, port <const>, host <const>, key <const> = endpoint(hostname)
 	local head <const>, keep <const> = request_head(method, host, url, header, length or (content and #content))
 	local idle <const> = pool[key]
-	local conn = idle and table.remove(idle)
+	local conn <const> = idle and table.remove(idle) or assert(socket.connect(protocol, addr, port))
 	if idle and #idle == 0 then
 		pool[key] = nil
 	end
-	while true do
-		local reused <const> = conn ~= nil
-		conn = conn or assert(socket.connect(protocol, addr, port))
-		local ok <const>, result <const>, err <const> = pcall(begin, conn, keep and key, head, method, recvheader, content, length)
-		if ok and result then
-			return result
-		end
+	local ok <const>, result <const> = pcall(begin, conn, keep and key, head, method, recvheader, content, length)
+	if not ok then
 		conn:close()
-		if not ok or not reused then
-			error(err or result, 0)
-		end
-		-- 仅在池连接写失败或没收到状态行时重试一次。解析失败不重发。
-		conn = nil
+		error(result, 0)
 	end
+	return result
 end
 
 function http.request(method, hostname, url, recvheader, header, content)
