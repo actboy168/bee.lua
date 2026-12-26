@@ -126,15 +126,6 @@ lm:source_set "source_lua" {
 }
 
 lm:source_set "source_bee" {
-    objdeps = "apply_lua_patch",
-    includes = lm.luadir,
-    sources = "3rd/lua-seri/lua-seri.cpp",
-    msvc = {
-        flags = "/wd4244"
-    }
-}
-
-lm:source_set "source_bee" {
     sources = "3rd/fmt/format.cc",
 }
 

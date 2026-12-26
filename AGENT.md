@@ -66,7 +66,7 @@ Lua 用户代码
   - `bee/subprocess/` — 子进程管理，支持 stdin/stdout/stderr 管道
   - `bee/filewatch/` — 文件系统监控（inotify / FSEvents / ReadDirectoryChangesW）
   - `bee/thread/` — 线程、自旋锁、原子操作、信号量
-  - `bee/lua/` — Lua 绑定基础设施（binding.h、module.h、错误处理）
+  - `bee/lua/` — Lua 绑定基础设施、错误处理和进程内消息序列化
   - `bee/sys/` — 路径、文件句柄、错误码的平台抽象
   - `bee/crash/` — 栈展开与崩溃报告
 
@@ -78,7 +78,7 @@ Lua 用户代码
 
 - **`test/`** — 每个模块一个测试文件，均为 Lua 脚本。
 
-- **`3rd/`** — 第三方依赖：`lua54/`、`lua55/`、`fmt/`（格式化）、`filesystem.h`（backport）、`lua-seri`（序列化）。
+- **`3rd/`** — 第三方依赖包括 `lua54/`、`lua55/`、`fmt/`（格式化）和 `filesystem.h`（backport）。
 
 - **`bootstrap/`** — 预加载 bee 库的独立启动器可执行文件。
 

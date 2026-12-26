@@ -54,6 +54,7 @@ local function TestSuit(f)
     f(1, { 1, 2 })
     f(1, 2, { A = { B = { C = "D" } } })
     f(1, nil, 2)
+    f("write", 42, ("a\0"):rep(4096))
 end
 
 function test_channel:test_pop_1()
@@ -66,6 +67,7 @@ function test_channel:test_pop_1()
         chan:push(...)
         lt.assertEquals(pack_pop(chan:pop()), table.pack(...))
     end
+    test_ok()
     TestSuit(test_ok)
     -- 基本和serialization的测试重复，所以failed就不测了
     channel.destroy "test"

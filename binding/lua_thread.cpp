@@ -1,7 +1,7 @@
 #include <3rd/lua-patch/bee_newstate.h>
-#include <3rd/lua-seri/lua-seri.h>
 #include <bee/lua/binding.h>
 #include <bee/lua/error.h>
+#include <bee/lua/serialization.h>
 #include <bee/lua/state.h>
 #include <bee/thread/lock.h>
 #include <bee/thread/setname.h>
@@ -79,7 +79,7 @@ namespace bee::lua_thread {
         }
         void* params = args->params;
         delete args;
-        int n = seri_unpackptr(L, params);
+        int n = serialization::unpack_owned(L, params);
         lua_call(L, n, 0);
         return 0;
     }
@@ -102,7 +102,7 @@ namespace bee::lua_thread {
 
     static int lcreate(lua_State* L) {
         auto source          = lua::checkstrview(L, 1);
-        void* params         = seri_pack(L, 1, NULL);
+        void* params         = serialization::pack(L, 1);
         int id               = gen_threadid();
         thread_args* args    = new thread_args { std::string { source.data(), source.size() }, id, params };
         thread_handle handle = thread_create(thread_main, args);

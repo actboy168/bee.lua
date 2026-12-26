@@ -24,7 +24,7 @@ Lua 扩展库，为 Lua 5.4 / 5.5 提供系统级原生绑定。
 |------|------|------|
 | `bee.platform` | `meta/platform.lua` | 平台/编译器/架构信息（纯数据表） |
 | `bee.filesystem` | `meta/filesystem.lua` | 路径与文件系统操作 |
-| `bee.serialization` | `meta/serialization.lua` | 序列化（线程/通道的底层） |
+| `bee.serialization` | `meta/serialization.lua` | 进程内序列化（线程和通道传值） |
 | `bee.time` | `meta/time.lua` | 墙钟 / 单调 / 线程 CPU 时间 |
 | `bee.sys` | `meta/sys.lua` | 可执行文件路径、文件锁 |
 | `bee.socket` | `meta/socket.lua` | TCP/UDP/Unix socket |
@@ -45,7 +45,7 @@ Lua 扩展库，为 Lua 5.4 / 5.5 提供系统级原生绑定。
 - **三态返回值**（socket / epoll / select 等非阻塞接口）：成功 → 值；`false` → 需等待（非错误）；`nil, errmsg` → 失败/对端关闭。参数校验错误才 `error()`。
 - 句柄类对象用 to-be-closed 管理：`local fd <close> = assert(socket.create "tcp")`。
 - 子进程管道是标准 `file*`，用 `:read "a"` / `:write` / `:close`。
-- 线程/通道传值经 `bee.serialization`，只支持 `nil/boolean/number/string/table/light C function`。
+- 线程和通道通过 `bee.serialization` 传值，支持 `nil/boolean/number/string/table/lightuserdata/light C function`。仅解包同一进程内的可信消息。`pack` 返回的指针须由 `unpack` 消费一次，`packstring` 的结果可重复解包。
 - 平台上不可用的模块/接口在测试中跳过（`test/test_skip.lua`、`test/supported.lua`）。
 
 ## 可选链（编译期 patch）

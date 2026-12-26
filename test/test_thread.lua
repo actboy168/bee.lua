@@ -71,10 +71,14 @@ end
 
 function test_thread:test_thread_initargs()
     assertNotThreadError()
+    local t = {}
+    t[t] = t
     local thd = createThread([[
-        local args = ...
+        local args, t, other, bytes = ...
         assert(args == "hello")
-    ]], "hello")
+        assert(t == other and t[t] == t)
+        assert(bytes == ("a\0"):rep(8192))
+    ]], "hello", t, t, ("a\0"):rep(8192))
     thread.wait(thd)
     assertNotThreadError()
 end

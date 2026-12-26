@@ -1,7 +1,7 @@
-#include <3rd/lua-seri/lua-seri.h>
 #include <bee/lua/binding.h>
 #include <bee/lua/error.h>
 #include <bee/lua/module.h>
+#include <bee/lua/serialization.h>
 #include <bee/lua/udata.h>
 #include <bee/net/event.h>
 #include <bee/net/socket.h>
@@ -108,7 +108,7 @@ namespace bee::lua_channel {
 
     static int lchannel_push(lua_State* L) {
         auto& bc   = lua::checkudata<channel::box>(L, 1);
-        void* data = seri_pack(L, 1, NULL);
+        void* data = serialization::pack(L, 1);
         bc->push(data);
         return 0;
     }
@@ -121,7 +121,7 @@ namespace bee::lua_channel {
             return 1;
         }
         lua_pushboolean(L, 1);
-        return 1 + seri_unpackptr(L, data);
+        return 1 + serialization::unpack_owned(L, data);
     }
 
     static int lchannel_fd(lua_State* L) {
