@@ -242,11 +242,23 @@ function test_fw:test_async_cancel()
             require("bee.thread").sleep(30)
             local f <close> = assert(io.open(path, "wb"))
         ]], (root / "delayed"):string())
+        local deadline <const> = time.monotonic() + 3000
         local op, token = as:wait(3000)()
         thread.wait(writer)
-        assert(op == async.OP_EVENT and token == "live")
-        local kind, name = sub:changes()()
-        assert(kind and name:match("delayed$"))
+        while op do
+            lt.assertEquals(op, async.OP_EVENT)
+            lt.assertEquals(token, "live")
+            local changed = false
+            for _, path in sub:changes() do
+                changed = true
+                if path:match("[/\\]delayed$") then return end
+            end
+            assert(changed, "live subscription returned an empty batch")
+            local remaining <const> = deadline - time.monotonic()
+            if remaining <= 0 then break end
+            op, token = as:wait(remaining)()
+        end
+        error("live subscription did not report delayed")
     end)
 end
 
