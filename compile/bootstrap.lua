@@ -1,6 +1,7 @@
 local lm = require "luamake"
 
 lm:src "source_bootstrap" {
+    defines = "BEE_STATIC",
     includes = {
         ".",
         lm.luadir,
