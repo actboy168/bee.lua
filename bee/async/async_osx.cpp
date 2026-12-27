@@ -106,26 +106,28 @@ namespace bee::async {
         }
         dispatch_source_set_event_handler(s->write_src, ^{
             if (!s->w.pending) return;
-            io_completion c;
-            c.request_id = s->w.request_id;
-            c.error_code = 0;
-            c.op    = async_op::write;
-            int rc  = 0;
-            auto ss = net::socket::sendv(fd, rc, span<const net::socket::iobuf>(s->w.iov.data(), s->w.iov.size()));
-            switch (ss) {
-            case net::socket::status::success:
-                c.status            = async_status::success;
-                c.bytes_transferred = static_cast<size_t>(rc);
-                break;
-            case net::socket::status::wait:
-                return;
-            case net::socket::status::failed:
-                c.status            = async_status::error;
-                c.bytes_transferred = 0;
-                c.error_code        = errno;
-                break;
+            io_completion c { s->w.request_id, async_status::success, *s->w.pending, 0, 0 };
+            if (c.op == async_op::connect) {
+                int err = 0;
+                if (!net::socket::errcode(fd, err) || err != 0) {
+                    c.status     = async_status::error;
+                    c.error_code = err != 0 ? err : errno;
+                }
+            } else {
+                int rc = 0;
+                switch (net::socket::sendv(fd, rc, span<const net::socket::iobuf>(s->w.iov.data(), s->w.iov.size()))) {
+                case net::socket::status::success:
+                    c.bytes_transferred = static_cast<size_t>(rc);
+                    break;
+                case net::socket::status::wait:
+                    return;
+                case net::socket::status::failed:
+                    c.status     = async_status::error;
+                    c.error_code = errno;
+                    break;
+                }
             }
-            s->w.pending = false;
+            s->w.pending.reset();
             dispatch_suspend(s->write_src);
             this->enqueue_completion(c);
         });
@@ -136,7 +138,14 @@ namespace bee::async {
         return s;
     }
 
-    void async::release_fd(net::fd_t fd) {
+    void async::fd_sources::cancel() {
+        dispatch_source_cancel(read_src);
+        dispatch_source_cancel(write_src);
+        if (!r.pending) dispatch_resume(read_src);
+        if (!w.pending) dispatch_resume(write_src);
+    }
+
+    void async::cancel(net::fd_t fd) {
         auto it = m_fd_map.find(fd);
         if (it == m_fd_map.end()) return;
         fd_sources* s = it->second;
@@ -145,16 +154,11 @@ namespace bee::async {
         dispatch_sync(m_queue, ^{
             if (s->r.pending) {
                 enqueue_completion({ s->r.request_id, async_status::cancel, async_op::read, 0, 0 });
-            } else {
-                dispatch_resume(s->read_src);
             }
-            dispatch_source_cancel(s->read_src);
             if (s->w.pending) {
-                enqueue_completion({ s->w.request_id, async_status::cancel, async_op::write, 0, 0 });
-            } else {
-                dispatch_resume(s->write_src);
+                enqueue_completion({ s->w.request_id, async_status::cancel, *s->w.pending, 0, 0 });
             }
-            dispatch_source_cancel(s->write_src);
+            s->cancel();
         });
         delete s;
     }
@@ -178,7 +182,7 @@ namespace bee::async {
         if (!s || s->w.pending) return false;
         s->w.iov        = dynarray<net::socket::iobuf>(bufs.data(), bufs.size());
         s->w.request_id = request_id;
-        s->w.pending    = true;
+        s->w.pending    = async_op::write;
         dispatch_resume(s->write_src);
         return true;
     }
@@ -222,42 +226,17 @@ namespace bee::async {
         auto status = net::socket::connect(fd, ep);
         if (status == net::socket::status::success) {
             dispatch_async(m_queue, ^{
-                io_completion c;
-                c.request_id        = request_id;
-                c.op                = async_op::connect;
-                c.status            = async_status::success;
-                c.bytes_transferred = 0;
-                c.error_code        = 0;
-                this->enqueue_completion(c);
+                enqueue_completion({ request_id, async_status::success, async_op::connect, 0, 0 });
             });
             return true;
         }
-        if (status == net::socket::status::wait) {
-            // Connect completion comes as write-ready; use one-shot (rare).
-            dispatch_source_t src = dispatch_source_create(DISPATCH_SOURCE_TYPE_WRITE, fd, 0, m_queue);
-            if (!src) return false;
-            dispatch_source_set_event_handler(src, ^{
-                int err = 0;
-                io_completion c;
-                c.request_id = request_id;
-                c.op         = async_op::connect;
-                if (net::socket::errcode(fd, err) && err == 0) {
-                    c.status            = async_status::success;
-                    c.bytes_transferred = 0;
-                    c.error_code        = 0;
-                } else {
-                    c.status            = async_status::error;
-                    c.bytes_transferred = 0;
-                    c.error_code        = (err != 0) ? err : errno;
-                }
-                dispatch_source_cancel(src);
-                this->enqueue_completion(c);
-            });
-            dispatch_source_set_cancel_handler(src, ^{ dispatch_release(src); });
-            dispatch_resume(src);
-            return true;
-        }
-        return false;
+        if (status != net::socket::status::wait) return false;
+        fd_sources* s = get_or_create(fd);
+        if (!s || s->w.pending) return false;
+        s->w.request_id = request_id;
+        s->w.pending    = async_op::connect;
+        dispatch_resume(s->write_src);
+        return true;
     }
 
     bool async::submit_file_read(file_handle::value_type fd, void* buffer, size_t len, int64_t offset, uint64_t request_id) {
@@ -298,10 +277,6 @@ namespace bee::async {
             this->enqueue_completion(c);
         });
         return true;
-    }
-
-    void async::cancel(net::fd_t fd) {
-        release_fd(fd);
     }
 
     bool async::submit_poll(net::fd_t fd, uint64_t request_id) {
@@ -352,14 +327,12 @@ namespace bee::async {
         if (!m_stopped) {
             m_stopped = true;
             close_events();
-            // Cancel all fd sources.
-            for (auto& [fd, s] : m_fd_map) {
-                if (s->read_src)  { if (!s->r.pending) dispatch_resume(s->read_src);  dispatch_source_cancel(s->read_src);  }
-                if (s->write_src) { if (!s->w.pending) dispatch_resume(s->write_src); dispatch_source_cancel(s->write_src); }
-            }
             if (m_queue) {
                 dispatch_sync(m_queue, ^{
-                    for (auto& [fd, s] : m_fd_map) delete s;
+                    for (auto& [fd, s] : m_fd_map) {
+                        s->cancel();
+                        delete s;
+                    }
                     m_fd_map.clear();
                 });
                 dispatch_release(m_queue);

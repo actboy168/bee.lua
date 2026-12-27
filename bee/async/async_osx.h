@@ -13,6 +13,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <deque>
+#include <optional>
 #include <unordered_map>
 
 namespace bee::net {
@@ -57,6 +58,7 @@ namespace bee::async {
 
         // Per-fd persistent read/write sources (reused via suspend/resume)
         struct fd_sources {
+            void cancel();
             dispatch_source_t read_src  = nullptr;
             dispatch_source_t write_src = nullptr;
             // Current pending op for each direction (updated before resume)
@@ -66,8 +68,8 @@ namespace bee::async {
                 dynarray<net::socket::iobuf> iov;
             } r;
             struct write_op {
-                uint64_t    request_id = 0;
-                bool        pending    = false;
+                uint64_t request_id = 0;
+                std::optional<async_op> pending;
                 dynarray<net::socket::iobuf> iov;
             } w;
         };
@@ -75,7 +77,6 @@ namespace bee::async {
         std::unordered_map<net::fd_t, fd_sources*> m_fd_map;
 
         fd_sources* get_or_create(net::fd_t fd);
-        void release_fd(net::fd_t fd);
 
         // Enqueue a completion from the GCD queue thread.
         void enqueue_completion(const io_completion& c);

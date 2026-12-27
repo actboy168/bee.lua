@@ -242,6 +242,13 @@ GUID guid_acceptex = WSAID_ACCEPTEX;
         return true;
     }
 
+    static io_completion finish_connect(const async::overlapped_ext& ext) {
+        if (setsockopt(static_cast<SOCKET>(ext.accept_sock), SOL_SOCKET, SO_UPDATE_CONNECT_CONTEXT, nullptr, 0) != 0) {
+            return { ext.request_id, async_status::error, async_op::connect, 0, WSAGetLastError() };
+        }
+        return { ext.request_id, async_status::success, async_op::connect, 0, 0 };
+    }
+
     bool async::submit_connect(net::fd_t fd, const net::endpoint& ep, uint64_t request_id) {
         auto ext = std::make_unique<overlapped_ext>();
         memset(ext->overlapped, 0, sizeof(ext->overlapped));
@@ -267,7 +274,11 @@ GUID guid_acceptex = WSAID_ACCEPTEX;
         }
         auto fn_connectex = reinterpret_cast<LPFN_CONNECTEX>(m_connectex);
         BOOL ok           = fn_connectex(static_cast<SOCKET>(fd), ep.addr(), ep.addrlen(), nullptr, 0, nullptr, reinterpret_cast<LPOVERLAPPED>(as_ov(ext.get())));
-        if (!ok && WSAGetLastError() != WSA_IO_PENDING) {
+        if (ok) {
+            m_sync_completions.push_back(finish_connect(*ext));
+            return true;
+        }
+        if (WSAGetLastError() != WSA_IO_PENDING) {
             return false;
         }
         ext.release();  // ownership transferred to IOCP
@@ -399,22 +410,11 @@ GUID guid_acceptex = WSAID_ACCEPTEX;
                 c.status     = async_status::error;
                 c.error_code = static_cast<int>(err);
             }
-        } else if (ext->type == async::overlapped_ext::op_connect) {
-            if (err == 0) {
-                // Update the socket context so getsockname/shutdown/etc. work correctly.
-                if (setsockopt(static_cast<SOCKET>(ext->accept_sock), SOL_SOCKET, SO_UPDATE_CONNECT_CONTEXT, nullptr, 0) != 0) {
-                    c.status     = async_status::error;
-                    c.error_code = static_cast<int>(WSAGetLastError());
-                    return c;
-                }
-                c.status = async_status::success;
-            } else {
-                c.status     = async_status::error;
-                c.error_code = static_cast<int>(err);
-            }
         } else if (err != 0) {
             c.status     = err == ERROR_OPERATION_ABORTED ? async_status::cancel : async_status::error;
             c.error_code = static_cast<int>(err);
+        } else if (ext->type == async::overlapped_ext::op_connect) {
+            return finish_connect(*ext);
         } else if (entry.dwNumberOfBytesTransferred == 0 &&
                    ext->type != async::overlapped_ext::op_file_read &&
                    ext->type != async::overlapped_ext::op_file_write &&

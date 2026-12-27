@@ -473,8 +473,9 @@ namespace bee::async {
         if (state.read_op && state.read_op->type == pending_op::read) {
             m_sync_completions.push_back({ state.read_op->request_id, async_status::cancel, async_op::read, 0, 0 });
         }
-        if (state.write_op && state.write_op->type == pending_op::write) {
-            m_sync_completions.push_back({ state.write_op->request_id, async_status::cancel, async_op::write, 0, 0 });
+        if (state.write_op) {
+            const auto kind = state.write_op->type == pending_op::connect ? async_op::connect : async_op::write;
+            m_sync_completions.push_back({ state.write_op->request_id, async_status::cancel, kind, 0, 0 });
         }
         delete state.read_op;
         delete state.write_op;

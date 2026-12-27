@@ -44,14 +44,15 @@ end
 function asfd:submit_accept(listen_fd, udata)
 end
 
----提交异步connect操作
+---提交异步连接。提交成功后，即使调用 cancel，也会收到且只收到一次 OP_CONNECT。
+---取消成功时状态为 CANCEL，若连接已完成则返回原结果。
 ---@param fd bee.socket.fd socket 对象
 ---@param host string 目标主机名或IP地址
 ---@param port integer 目标端口号
 ---@param udata any 用户自定义数据，completion 时原样返回
 ---@return boolean? # 成功返回true，失败返回nil
 ---@return string? # 错误消息
----@overload fun(self: bee.async.fd, fd: bee.socket.fd, ep: bee.socket.endpoint, udata: any): boolean?, string?
+---@overload fun(self: bee.async.fd, fd: bee.socket.fd, ep: bee.endpoint, udata: any): boolean?, string?
 function asfd:submit_connect(fd, host, port, udata)
 end
 

@@ -320,9 +320,37 @@ function m.test_tcp_connect()
     assert(as:associate(cfd))
     lt.assertEquals(as:submit_connect(cfd, "127.0.0.1", port, 99), true)
 
-    local _, token, status = wait_completion(as)
+    local op, token, status = wait_completion(as)
+    lt.assertEquals(op, async.OP_CONNECT)
     lt.assertEquals(token, 99)
     lt.assertEquals(status, SUCCESS)
+    as:cancel(cfd)
+    assert(as:poll()() == nil)
+end
+
+function m.test_tcp_connect_cancel()
+    local as <close> = assert(async.create(1))
+    local listener <close> = SimpleServer(as, "tcp", "127.0.0.1", 0)
+    local client <close> = assert(socket.create "tcp")
+    assert(as:associate(client))
+    assert(as:associate(client))
+    local weak <const> = setmetatable({}, { __mode = "v" })
+    do
+        local ep <const> = listener:info "socket"
+        local token <const> = {}
+        weak[1], weak[2] = ep, token
+        assert(as:submit_connect(client, ep, token))
+        as:cancel(client)
+        as:cancel(client)
+        -- The connection may have completed before cancellation.
+        local op, result, status = wait_completion(as)
+        assert(op == async.OP_CONNECT and result == token)
+        assert(status == CANCEL or status == SUCCESS)
+    end
+    assert(as:poll()() == nil)
+    collectgarbage "collect"
+    collectgarbage "collect"
+    assert(next(weak) == nil)
 end
 
 --- 测试文件读写
@@ -701,30 +729,6 @@ if platform.os == "windows" then
             sel:wait(1000)
             lt.assertEquals(peer:recv(1), "x")
         end
-    end
-
-    --- 测试 associate 和 cancel（仅 Windows）
-    function m.test_associate_cancel()
-        local as <close> = assert(async.create(64))
-        local sfd <close> = assert(socket.create("tcp"))
-        -- associate 应该成功
-        lt.assertEquals(as:associate(sfd), true)
-        -- 重复 associate 同一个 socket 也应该成功（已关联）
-        lt.assertEquals(as:associate(sfd), true)
-
-        assert(sfd:bind("127.0.0.1", 0))
-        assert(sfd:listen())
-        local _, port = sfd:info "socket":value()
-
-        local cfd <close> = assert(socket.create "tcp")
-        lt.assertEquals(as:associate(cfd), true)
-        lt.assertEquals(as:submit_connect(cfd, "127.0.0.1", port, "connect_tok"), true)
-
-        -- cancel 不应该崩溃
-        as:cancel(cfd)
-
-        -- 等待 connect 完成（可能是成功或取消）
-        wait_completion(as)
     end
 end
 

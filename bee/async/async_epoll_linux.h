@@ -52,8 +52,8 @@ namespace bee::async {
         // Per-fd state: tracks up to one read-direction and one write-direction pending op,
         // plus the currently registered epoll events mask.
         struct fd_state {
-            pending_op* read_op  = nullptr;  // EPOLLIN direction (read/accept/connect)
-            pending_op* write_op = nullptr;  // EPOLLOUT direction (write)
+            pending_op* read_op  = nullptr;  // EPOLLIN direction (read/accept/fd_poll)
+            pending_op* write_op = nullptr;  // EPOLLOUT direction (write/connect)
             uint32_t events      = 0;        // currently registered events mask
         };
 
