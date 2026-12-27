@@ -165,7 +165,7 @@ namespace bee::lua_socket {
                 lua_pushboolean(L, 0);
                 return 1;
             case net::socket::status::failed:
-                return lua::return_net_error(L, "connect");
+                return lua::return_socket_error(L, "connect");
             default:
                 std::unreachable();
             }
@@ -174,7 +174,7 @@ namespace bee::lua_socket {
             net::endpoint stack_ep;
             const auto& ep = to_endpoint(L, 2, stack_ep);
             if (!net::socket::bind(fd, ep)) {
-                return lua::return_net_error(L, "bind");
+                return lua::return_socket_error(L, "bind");
             }
             lua_pushboolean(L, 1);
             return 1;
@@ -183,7 +183,7 @@ namespace bee::lua_socket {
             constexpr int kDefaultBackLog = 5;
             auto backlog                  = lua::optinteger<int, kDefaultBackLog>(L, 2);
             if (!net::socket::listen(fd, backlog)) {
-                return lua::return_net_error(L, "listen");
+                return lua::return_socket_error(L, "listen");
             }
             lua_pushboolean(L, 1);
             return 1;
@@ -198,7 +198,7 @@ namespace bee::lua_socket {
                 lua::newudata<net::fd_t>(L, newfd);
                 return 1;
             case net::socket::status::failed:
-                return lua::return_net_error(L, "accept");
+                return lua::return_socket_error(L, "accept");
             default:
                 std::unreachable();
             }
@@ -219,7 +219,7 @@ namespace bee::lua_socket {
                 b.pushresultsize(L, rc);
                 return 1;
             case net::socket::recv_status::failed:
-                return lua::return_net_error(L, "recv");
+                return lua::return_socket_error(L, "recv");
             default:
                 std::unreachable();
             }
@@ -235,7 +235,7 @@ namespace bee::lua_socket {
                 lua_pushinteger(L, rc);
                 return 1;
             case net::socket::status::failed:
-                return lua::return_net_error(L, "send");
+                return lua::return_socket_error(L, "send");
             default:
                 std::unreachable();
             }
@@ -260,7 +260,7 @@ namespace bee::lua_socket {
                 lua_pushinteger(L, rc);
                 return 1;
             case net::socket::status::failed:
-                return lua::return_net_error(L, "sendv");
+                return lua::return_socket_error(L, "sendv");
             default:
                 std::unreachable();
             }
@@ -280,7 +280,7 @@ namespace bee::lua_socket {
                 lua_pushboolean(L, 0);
                 return 1;
             case net::socket::status::failed:
-                return lua::return_net_error(L, "recvfrom");
+                return lua::return_socket_error(L, "recvfrom");
             default:
                 std::unreachable();
             }
@@ -298,14 +298,14 @@ namespace bee::lua_socket {
                 lua_pushinteger(L, rc);
                 return 1;
             case net::socket::status::failed:
-                return lua::return_net_error(L, "sendto");
+                return lua::return_socket_error(L, "sendto");
             default:
                 std::unreachable();
             }
         }
         static int shutdown(lua_State* L, net::fd_t fd, net::socket::shutdown_flag flag) {
             if (!net::socket::shutdown(fd, flag)) {
-                return lua::return_net_error(L, "shutdown");
+                return lua::return_socket_error(L, "shutdown");
             }
             lua_pushboolean(L, 1);
             return 1;
@@ -327,13 +327,13 @@ namespace bee::lua_socket {
         static int status(lua_State* L, net::fd_t fd) {
             int err = 0;
             if (!net::socket::errcode(fd, err)) {
-                return lua::return_net_error(L, "getsockopt(SO_ERROR)");
+                return lua::return_socket_error(L, "getsockopt(SO_ERROR)");
             }
             if (!err) {
                 lua_pushboolean(L, 1);
                 return 1;
             }
-            return lua::return_net_error(L, "status", err);
+            return lua::return_socket_error(L, "status", err);
         }
         static int info(lua_State* L, net::fd_t fd) {
             auto which = lua::checkstrview(L, 2);
@@ -342,13 +342,13 @@ namespace bee::lua_socket {
                 if (net::socket::getpeername(fd, ep)) {
                     return 1;
                 }
-                return lua::return_net_error(L, "getpeername");
+                return lua::return_socket_error(L, "getpeername");
             } else if (which == "socket") {
                 auto& ep = lua::newudata<net::endpoint>(L);
                 if (net::socket::getsockname(fd, ep)) {
                     return 1;
                 }
-                return lua::return_net_error(L, "getsockname");
+                return lua::return_socket_error(L, "getsockname");
             }
             return 0;
         }
@@ -358,7 +358,7 @@ namespace bee::lua_socket {
             auto value                      = lua::checkinteger<int>(L, 3);
             bool ok                         = net::socket::setoption(fd, opt, value);
             if (!ok) {
-                return lua::return_net_error(L, "setsockopt");
+                return lua::return_socket_error(L, "setsockopt");
             }
             lua_pushboolean(L, 1);
             return 1;
@@ -400,7 +400,7 @@ namespace bee::lua_socket {
             if (fd != net::retired_fd) {
                 if (!net::socket::close(fd)) {
                     fd = net::retired_fd;
-                    return lua::return_net_error(L, "close");
+                    return lua::return_socket_error(L, "close");
                 }
                 fd = net::retired_fd;
             }
@@ -499,7 +499,7 @@ namespace bee::lua_socket {
         auto protocol = (net::socket::protocol)luaL_checkoption(L, 1, NULL, opts);
         auto fd       = net::socket::open(protocol);
         if (fd == net::retired_fd) {
-            return lua::return_net_error(L, "socket");
+            return lua::return_socket_error(L, "socket");
         }
         lua::newudata<net::fd_t>(L, fd);
         return 1;
@@ -567,7 +567,7 @@ namespace bee::lua_socket {
     static int l_pair(lua_State* L) {
         net::fd_t sv[2];
         if (!net::socket::pair(sv)) {
-            return lua::return_net_error(L, "socketpair");
+            return lua::return_socket_error(L, "socketpair");
         }
         lua::newudata<net::fd_t>(L, sv[0]);
         lua::newudata<net::fd_t>(L, sv[1]);
@@ -586,7 +586,7 @@ namespace bee::lua_socket {
     static int l_gethostname(lua_State* L) {
         auto hostname = net::socket::gethostname();
         if (!hostname) {
-            return lua::return_net_error(L, "gethostname");
+            return lua::return_socket_error(L, "gethostname");
         }
         lua_pushlstring(L, hostname->data(), hostname->size());
         return 1;

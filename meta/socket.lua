@@ -25,6 +25,7 @@ local fd = {}
 ---@param port? integer 端口号（当address为字符串时需要）
 ---@return boolean? # 成功返回true/false(等待中)，失败返回nil
 ---@return string? # 错误消息
+---@return integer? code # 系统错误码
 function fd:connect(address, port)
 end
 
@@ -33,6 +34,7 @@ end
 ---@param port? integer 端口号
 ---@return boolean? # 成功返回true，失败返回nil
 ---@return string? # 错误消息
+---@return integer? code # 系统错误码
 function fd:bind(address, port)
 end
 
@@ -40,12 +42,14 @@ end
 ---@param backlog? integer 等待队列长度，默认为5
 ---@return boolean? # 成功返回true，失败返回nil
 ---@return string? # 错误消息
+---@return integer? code # 系统错误码
 function fd:listen(backlog)
 end
 
 ---接受一个连接
 ---@return bee.socket.fd|boolean|nil # 成功返回新套接字，等待中返回false，失败返回nil
 ---@return string? # 错误消息
+---@return integer? code # 系统错误码
 function fd:accept()
 end
 
@@ -53,6 +57,7 @@ end
 ---@param len? integer 最大接收长度，默认为缓冲区大小
 ---@return string|boolean|nil # 成功返回数据，等待中返回false，连接关闭返回nil
 ---@return string? # 错误消息
+---@return integer? code # 系统错误码
 function fd:recv(len)
 end
 
@@ -60,6 +65,7 @@ end
 ---@param data string 要发送的数据
 ---@return integer|boolean|nil # 成功返回发送的字节数，等待中返回false，失败返回nil
 ---@return string? # 错误消息
+---@return integer? code # 系统错误码
 function fd:send(data)
 end
 
@@ -67,6 +73,7 @@ end
 ---@param ... string 要发送的数据块
 ---@return integer|boolean|nil # 成功返回已发送总字节数，等待中返回false，失败返回nil
 ---@return string? # 错误消息
+---@return integer? code # 系统错误码
 function fd:sendv(...)
 end
 
@@ -74,6 +81,7 @@ end
 ---@param len? integer 最大接收长度，默认为缓冲区大小
 ---@return string|boolean|nil data # 成功返回数据，等待中返回false，失败返回nil
 ---@return bee.endpoint|string? endpoint_or_error # 成功返回发送方端点，失败返回错误消息
+---@return integer? code # 系统错误码
 function fd:recvfrom(len)
 end
 
@@ -83,6 +91,7 @@ end
 ---@param port? integer 端口号
 ---@return integer|boolean|nil # 成功返回发送的字节数，等待中返回false，失败返回nil
 ---@return string? # 错误消息
+---@return integer? code # 系统错误码
 function fd:sendto(data, address, port)
 end
 
@@ -90,6 +99,7 @@ end
 ---@param how? "r"|"w" 关闭方向：r=读，w=写，默认关闭双向
 ---@return boolean? # 成功返回true，失败返回nil
 ---@return string? # 错误消息
+---@return integer? code # 系统错误码
 function fd:shutdown(how)
 end
 
@@ -97,6 +107,7 @@ end
 ---检查连接是否成功建立
 ---@return boolean? # 成功返回true，失败返回nil
 ---@return string? # 错误消息
+---@return integer? code # 系统错误码
 function fd:status()
 end
 
@@ -104,6 +115,7 @@ end
 ---@param which "peer"|"socket" 获取对端信息还是本端信息
 ---@return bee.endpoint? # 端点对象
 ---@return string? # 错误消息
+---@return integer? code # 系统错误码
 function fd:info(which)
 end
 
@@ -112,6 +124,7 @@ end
 ---@param value integer 选项值
 ---@return boolean? # 成功返回true，失败返回nil
 ---@return string? # 错误消息
+---@return integer? code # 系统错误码
 function fd:option(opt, value)
 end
 
@@ -128,6 +141,7 @@ end
 ---关闭套接字
 ---@return boolean? # 成功返回true，失败返回nil
 ---@return string? # 错误消息
+---@return integer? code # 系统错误码
 function fd:close()
 end
 
@@ -135,6 +149,7 @@ end
 ---@param protocol "tcp"|"udp"|"unix"|"tcp6"|"udp6" 协议类型
 ---@return bee.socket.fd? # 套接字对象
 ---@return string? # 错误消息
+---@return integer? code # 系统错误码
 function socket.create(protocol)
 end
 
@@ -151,6 +166,7 @@ end
 ---创建一对已连接的套接字
 ---@return bee.socket.fd? fd1 # 第一个套接字
 ---@return bee.socket.fd|string? fd2_or_error # 第二个套接字或错误消息
+---@return integer? code # 系统错误码
 function socket.pair()
 end
 
@@ -164,6 +180,7 @@ end
 ---获取主机名
 ---@return string? # 主机名
 ---@return string? # 错误消息
+---@return integer? code # 系统错误码
 function socket.gethostname()
 end
 

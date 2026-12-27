@@ -367,8 +367,9 @@ namespace bee::lua_async {
         luaL_checkany(L, 3);
         uint64_t id = pin_udata(L, as, 3);
         if (!as.handle->submit_accept(fd, id)) {
+            const int err = lua::last_net_error();
             pin_release(as, id);
-            return lua::return_net_error(L, "submit_accept");
+            return lua::return_socket_error(L, "submit_accept", err);
         }
         lua_pushboolean(L, 1);
         return 1;
@@ -397,8 +398,9 @@ namespace bee::lua_async {
         uint64_t id = pin(L, as, lua_gettop(L), udata_idx);
         lua_pop(L, 1);
         if (!as.handle->submit_connect(fd, *ep_ptr, id)) {
+            const int err = lua::last_net_error();
             pin_release(as, id);
-            return lua::return_net_error(L, "submit_connect");
+            return lua::return_socket_error(L, "submit_connect", err);
         }
         lua_pushboolean(L, 1);
         return 1;
@@ -451,8 +453,9 @@ namespace bee::lua_async {
         luaL_checkany(L, 3);
         uint64_t id = pin_udata(L, as, 3);
         if (!as.handle->submit_poll(fd, id)) {
+            const int err = lua::last_net_error();
             pin_release(as, id);
-            return lua::return_net_error(L, "submit_poll");
+            return lua::return_socket_error(L, "submit_poll", err);
         }
         lua_pushboolean(L, 1);
         return 1;
@@ -705,7 +708,7 @@ namespace bee::lua_async {
         if (!submit(*as.handle, fd, buf, id)) {
             const int err = lua::last_net_error();
             luaL_unref(L, -1, id);
-            return lua::return_net_error(L, "submit", err);
+            return lua::return_socket_error(L, "submit", err);
         }
         buf.in_flight = true;
         lua_pushboolean(L, 1);

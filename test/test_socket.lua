@@ -80,6 +80,14 @@ end
 
 local test_socket = lt.test "socket"
 
+function test_socket:test_error_code()
+    local fd <close> = assert(socket.create "tcp")
+    local peer, message, code = fd:info "peer"
+    lt.assertNil(peer)
+    lt.assertEquals(math.type(code), "integer")
+    lt.assertTrue(code ~= 0 and message:find("(net:" .. code .. ")", 1, true) ~= nil)
+end
+
 local TestUnixSock = "test.unixsock"
 
 local supportAutoUnlink = false

@@ -102,10 +102,11 @@ namespace bee::lua {
         push_sys_error(L, msg);
         return 2;
     }
-    int return_net_error(lua_State* L, std::string_view msg, int err) {
+    int return_socket_error(lua_State* L, std::string_view msg, int err) {
         lua_pushnil(L);
         push_error(L, msg, "net", sys_category(), err);
-        return 2;
+        lua_pushinteger(L, err);
+        return 3;
     }
     int return_net_error(lua_State* L, std::string_view msg) {
         lua_pushnil(L);

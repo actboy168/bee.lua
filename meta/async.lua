@@ -41,6 +41,7 @@ end
 ---@param udata any 用户自定义数据，completion 时原样返回
 ---@return boolean? # 成功返回true，失败返回nil
 ---@return string? # 错误消息
+---@return integer? code # 系统错误码
 function asfd:submit_accept(listen_fd, udata)
 end
 
@@ -52,7 +53,8 @@ end
 ---@param udata any 用户自定义数据，completion 时原样返回
 ---@return boolean? # 成功返回true，失败返回nil
 ---@return string? # 错误消息
----@overload fun(self: bee.async.fd, fd: bee.socket.fd, ep: bee.endpoint, udata: any): boolean?, string?
+---@return integer? code # 系统错误码
+---@overload fun(self: bee.async.fd, fd: bee.socket.fd, ep: bee.endpoint, udata: any): boolean?, string?, integer?
 function asfd:submit_connect(fd, host, port, udata)
 end
 
@@ -92,6 +94,7 @@ end
 ---@param udata any 用户自定义数据，completion 时原样返回
 ---@return boolean? # 成功返回true，失败返回nil
 ---@return string? # 错误消息
+---@return integer? code # 系统错误码
 function asfd:submit_poll(fd, udata)
 end
 
@@ -155,6 +158,7 @@ end
 ---开始发送。部分写和发送中追加的数据自动续写，排空或失败时返回一次 OP_WRITE，字节数为 0。
 ---@return boolean? # 成功提交返回 true，队列为空或已有在途写返回 false，提交失败返回 nil
 ---@return string? # 提交失败时的错误消息
+---@return integer? code # 系统错误码
 function writebuf:submit()
 end
 
@@ -173,6 +177,7 @@ local readbuf = {}
 ---向环形缓冲区的空闲区域提交一次读取，完成时返回 OP_READ 和本次读取的字节数。
 ---@return boolean? # 成功提交返回 true，缓冲区已满或已有在途读返回 false，提交失败返回 nil
 ---@return string? # 提交失败时的错误消息
+---@return integer? code # 系统错误码
 function readbuf:submit()
 end
 
