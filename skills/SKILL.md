@@ -29,6 +29,7 @@ Lua 扩展库，为 Lua 5.4 / 5.5 提供系统级原生绑定。
 | `bee.time` | `meta/time.lua` | 墙钟 / 单调 / 线程 CPU 时间 |
 | `bee.sys` | `meta/sys.lua` | 可执行文件路径、文件锁 |
 | `bee.socket` | `meta/socket.lua` | TCP/UDP/Unix socket |
+| `bee.tls` | `meta/tls.lua` | TLS 上下文、握手、加解密 |
 | `bee.select` | `meta/select.lua` | select 风格多路复用 |
 | `bee.epoll` | `meta/epoll.lua` | epoll 风格多路复用（Windows 走 IOCP） |
 | `bee.async` | `meta/async.lua` | 异步 I/O（IOCP / io_uring / GCD） |

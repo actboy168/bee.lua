@@ -90,9 +90,9 @@ Lua 用户代码
 - `async_macos.cpp` — macOS (GCD)
 - `async_win.cpp` — Windows (IOCP)
 
-### Lua 模块（均在 `bee.*` 命名空间下）
+### 原生 Lua 模块（`bee.*`）
 
-`socket`、`subprocess`、`thread`、`async`、`filesystem`、`filewatch`、`channel`、`epoll`、`select`、`serialization`、`time`、`crash`、`debugging`、`platform`、`sys`、`windows`
+`socket`、`tls`、`subprocess`、`thread`、`async`、`filesystem`、`filewatch`、`channel`、`epoll`、`select`、`serialization`、`time`、`crash`、`debugging`、`platform`、`sys`、`windows`
 
 ### 自定义 Lua 补丁
 

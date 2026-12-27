@@ -7,6 +7,7 @@ Lua runtime and toolset
 ## Build
 
 * install [luamake](https://github.com/actboy168/luamake)
+* Linux and BSD builds need OpenSSL-compatible headers and libraries (`libssl-dev` on Ubuntu). Windows uses Schannel and macOS uses SecureTransport.
 *
   + `> luamake` (all in one)
   + `> luamake -EXE lua` (with `bee.dll`)
