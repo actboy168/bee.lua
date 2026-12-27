@@ -11,11 +11,17 @@
 #include <atomic>
 #include <bitset>
 #include <cstdint>
+#include <optional>
 #include <string_view>
 
 namespace bee::task {
 
     inline constexpr int kMaxWorker = 256;
+
+    struct exit_status {
+        int code;
+        bool close;
+    };
 
     class scheduler {
         static constexpr int kNoWorker = -1;
@@ -88,6 +94,7 @@ namespace bee::task {
         bee::spinlock dispatch_lock_;
         message_type startup_ = message_type::request;
         service_id main_ready_ {};
+        std::optional<exit_status> exit_;
 
     public:
         scheduler(int n, bool main, std::string_view source, const char *chunkname);
@@ -96,6 +103,11 @@ namespace bee::task {
         service &create_root(lua_State *L);
         // Zero on success, otherwise the worker creation error (errno).
         int run_workers(service &entry, bool use_main_thread);
+        void request_exit(exit_status status) noexcept;
+        // Only inspected by the host after all workers have returned.
+        std::optional<exit_status> requested_exit() const noexcept {
+            return exit_;
+        }
         bool started() const noexcept {
             return startup_ == message_type::empty_response || startup_ == message_type::response;
         }

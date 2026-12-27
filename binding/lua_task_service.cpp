@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <cassert>
 #include <cstdio>
+#include <cstdlib>
 #include <new>
 #include <utility>
 
@@ -202,6 +203,15 @@ namespace bee::task {
     }
 
     static int
+    request_exit(lua_State *L) {
+        const int code = lua_isboolean(L, 1)
+                             ? (lua_toboolean(L, 1) ? EXIT_SUCCESS : EXIT_FAILURE)
+                             : static_cast<int>(luaL_optinteger(L, 1, EXIT_SUCCESS));
+        context(L).sched.request_exit({ code, lua_toboolean(L, 2) != 0 });
+        return 0;
+    }
+
+    static int
     rawlog(lua_State *L) {
         if (!context(L).sched.logs.try_push(lua::checkstrview(L, 1)))
             return luaL_error(L, "log error");
@@ -350,6 +360,7 @@ namespace bee::task {
             { "timer_cancel", timer_cancel },
             { "now", now },
             { "rawlog", rawlog },
+            { "request_exit", request_exit },
             { "set_event", set_event },
             { nullptr, nullptr },
         };

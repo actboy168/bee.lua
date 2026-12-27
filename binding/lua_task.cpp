@@ -59,8 +59,7 @@ namespace bee::lua_task {
             lua::push_crt_error(L, "Create worker thread fail", err);
             return lua_error(L);
         }
-        lua_pushinteger(L, sched->started() ? 0 : 1);
-        return 1;
+        return 0;
     }
 
     static bool
@@ -127,8 +126,15 @@ namespace bee::lua_task {
             task::scheduler sched(static_cast<int>(n), main, source, chunkname);
             lua_pushlightuserdata(L, &sched);
             lua_pushvalue(L, 1);
-            if (lua_pcall(L, 2, 1, 0) == LUA_OK)
+            if (lua_pcall(L, 2, 0, 0) == LUA_OK) {
+                if (const auto status = sched.requested_exit()) {
+                    lua_pushinteger(L, status->code);
+                    lua_pushboolean(L, status->close);
+                    return 2;
+                }
+                lua_pushinteger(L, sched.started() ? 0 : 1);
                 return 1;
+            }
         } catch (const std::bad_alloc &) {
             allocation_failed = true;
         }

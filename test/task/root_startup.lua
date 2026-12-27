@@ -4,6 +4,7 @@ local role <const> = ...
 
 assert(package.loaded["bee.task"] == task and package.preload["bee.task"] == nil)
 assert(task.run == nil and not pcall(require, "bee.task.bootstrap"))
+assert(type(task.exit) == "function" and os.exit == task.exit)
 for _, name in ipairs {
     "self", "label", "start_service", "send_message", "post_message", "recv_message",
     "timer_add", "timer_sleep", "pack", "unpack", "unpack_payload", "discard_payload",
@@ -63,6 +64,30 @@ elseif role == "release" then
         print("config released")
         task.quit()
     end)
+    return {}
+elseif role == "exit" then
+    local mode <const> = select(2, ...)
+    local events <const> = require("bee.channel").query("exit-events")
+    local function finish()
+        local guard <close> = setmetatable({}, { __close = function() events:push("closed") end })
+        if mode == "startup" then os.exit(0, true) end
+        if mode == "child" then pcall(os.exit, 17) end
+        if mode == "default" then os.exit() end
+        if mode == "success" then task.exit(true) end
+        if mode == "failure" then os.exit(false) end
+        if mode == "handler" then xpcall(error, function() os.exit(false, true) end, "fail") end
+        events:push("continued")
+    end
+    if mode == "child" then return { stop = finish } end
+    _G.finalizer = setmetatable({}, { __gc = function() events:push("finalized") end })
+    assert(not pcall(os.exit, "invalid"))
+    if mode == "startup" then return finish() end
+    if mode == "rpc" then
+        task.call(task.spawn("root_startup", "exit", "child"), "stop")
+        events:push("resumed")
+        return
+    end
+    task.fork(function() task.sleep(1) finish() end)
     return {}
 elseif role == "a" or role == "b" then
     assert(task.name == role)
@@ -124,6 +149,7 @@ local function run(case, code, ...)
 end
 
 run("defaults", 0, "defaults OK")
+run("explicit_exit", 0, "explicit exit OK")
 run("native", 0, "service warning OK", "native API OK")
 run("entry", 0, "app|empty\t0", "app|args\t3\tone\tfalse\tthree")
 run("loader_error", 1, "Root fatal: loader rejected reject")

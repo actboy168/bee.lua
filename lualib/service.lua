@@ -37,6 +37,8 @@ local coroutine_create <const> = coroutine.create
 local coroutine_resume <const> = coroutine.resume
 local coroutine_close <const> = coroutine.close
 local coroutine_running <const> = coroutine.running
+local coroutine_isyieldable <const> = coroutine.isyieldable
+local can_close_self <const> = _VERSION ~= "Lua 5.4"
 
 -- The dispatcher yields the VM. Handlers yield only their own coroutine.
 local yield_service <const> = coroutine.yield
@@ -44,12 +46,28 @@ local yield_session <const> = coroutine.yield
 
 _G.coroutine = nil
 
--- Let the runtime finish shutdown and flush logs before process exit.
-os.exit = function(...)
-	error("os.exit is forbidden inside bee.task services; raise a Lua error instead", 2)
+local running_thread
+local exiting = false
+
+-- Leave process termination to the host. A Lua error could be caught by pcall.
+function task.exit(code, close)
+	if exiting or coroutine_running() ~= running_thread then
+		error("task.exit requires an active task coroutine", 2)
+	end
+	if not can_close_self and not coroutine_isyieldable() then
+		error("task.exit requires a yieldable coroutine on Lua 5.4", 2)
+	end
+	native.request_exit(code, close)
+	exiting = true
+	if can_close_self then
+		coroutine_close()
+	else
+		-- Lua 5.4 can only close a suspended coroutine from the dispatcher.
+		yield_session()
+	end
 end
 
-local running_thread
+os.exit = task.exit
 
 -- Error reporting
 
@@ -231,6 +249,16 @@ local function resume_thread(co, ...)
 		ok, result = coroutine_resume(co)
 	end
 	running_thread = nil
+	if exiting then
+		if not can_close_self then
+			ok, result = coroutine_close(co)
+		end
+		if not ok then
+			task.log("cleanup failed", result)
+		end
+		-- Do not resume a local job or send a reply during shutdown.
+		return yield_service()
+	end
 	if ok then
 		return
 	end

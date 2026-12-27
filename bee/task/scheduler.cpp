@@ -213,12 +213,20 @@ namespace bee::task {
         return false;
     }
 
+    // The first request wins, including during the root's startup RPC.
+    void
+    scheduler::request_exit(exit_status status) noexcept {
+        const bee::lock_guard guard(dispatch_lock_);
+        if (!exit_)
+            exit_ = status;
+    }
+
     // Return whether the owner has a job. Under dispatch_lock_, idle and
     // parked slots remain available until this scheduler assigns them.
     bool
     scheduler::dispatch(worker_thread &owner) {
         worker_states states;
-        if (!dispatch_completed(states)) {
+        if (exit_ || !dispatch_completed(states)) {
             quit_all_workers();
             return false;
         }

@@ -65,7 +65,32 @@ end
 
 if case == "single" or case == "chain" then config.worker = 1 end
 if case == "creation" or case == "background" then config.worker = 3 end
-if case == "native" then
+if case == "explicit_exit" then
+    local channel <const> = require "bee.channel"
+    local events <const> = channel.create("exit-events")
+    local host_exit <const> = os.exit
+    local function check(mode, expected, close)
+        config.bootstrap = { { name = "root_startup", args = { "exit", mode }, main_thread = mode == "success" } }
+        local status <const>, flag <const> = boot.run(config)
+        assert(status == expected and flag == close, mode)
+        assert(os.exit == host_exit)
+        assert(select(2, events:pop()) == "closed")
+        assert(select(2, events:pop()) == "finalized")
+        assert(not events:pop())
+    end
+    check("startup", 0, true)
+    check("rpc", 17, false)
+    check("default", 0, false)
+    check("success", 0, false)
+    check("failure", 1, false)
+    if _VERSION == "Lua 5.5" then check("handler", 1, true) end
+    channel.destroy("exit-events")
+    config.bootstrap = {}
+    local result <const> = table.pack(boot.run(config))
+    assert(result.n == 1 and result[1] == 0)
+    print("explicit exit OK")
+    return
+elseif case == "native" then
     config.service_source = string.dump(assert(loadfile("test/task/service/native.lua")))
     config.service_chunkname = "@test/task/service/native.lua"
 elseif case == "empty" then

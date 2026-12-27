@@ -29,7 +29,8 @@ local task = {}
 
 ---启动服务调度器并等待结束。仅在宿主 VM 中可用。
 ---@param config bee.task.config
----@return integer exitcode # 启动成功为 0，root 初始化失败为 1
+---@return integer exitcode # 显式退出时返回首个请求的状态码，否则启动成功为 0，root 初始化失败为 1
+---@return boolean? close # 仅显式退出时返回。宿主可传给 os.exit 的第二个参数
 function task.run(config)
 end
 
@@ -70,6 +71,14 @@ end
 
 ---请求当前服务退出。
 function task.quit()
+end
+
+---默认服务运行时将 os.exit 绑定到此函数。请求结束本次 task.run，宿主进程继续运行。
+---关闭发起请求的 task 协程。Lua 5.4 要求调用处可让出协程。
+---其他挂起协程的待关闭变量不会逐个关闭，阻塞调用也不会被抢占。
+---@param code? integer|boolean 默认成功，布尔值映射为平台的成功或失败状态
+---@param close? boolean 交给宿主决定是否关闭宿主的 Lua 状态
+function task.exit(code, close)
 end
 
 ---向目标服务发送请求，等待并返回处理结果。
