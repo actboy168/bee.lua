@@ -22,6 +22,7 @@ local epoll = {}
 local epfd = {}
 
 ---等待事件
+---Linux 上等待被中断时会提前返回空迭代器，调用方可继续等待。
 ---@param timeout? integer 超时时间，单位为毫秒，-1表示无限等待
 ---@return fun(): any?, integer? iterator # 返回迭代器函数，迭代产生 (关联对象, 事件标志)
 function epfd:wait(timeout)

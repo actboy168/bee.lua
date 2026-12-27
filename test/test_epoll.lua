@@ -91,6 +91,25 @@ function m.test_wait()
     end
 end
 
+if require("bee.platform").os == "linux" then
+    function m.test_wait_interrupt()
+        local p = require("shell"):runlua([[
+            local ep <close> = assert(require("bee.epoll").create(1))
+            io.stdout:write("ready"):flush()
+            ep:wait()
+        ]], { stdout = true, stderr = true })
+        lt.assertEquals(p.stdout:read(5), "ready")
+        require("bee.thread").sleep(10)
+        lt.assertTrue(p:kill(2)) -- SIGINT
+        assert(require("bee.subprocess").select({ p }, 2000))
+        if p:is_running() then
+            p:kill()
+        end
+        lt.assertEquals(p:wait(), 1, "epfd:wait() did not respond to SIGINT")
+        lt.assertNotNil(p.stderr:read("a"):find("interrupted!", 1, true))
+    end
+end
+
 local events = {
     "EPOLLIN",
     "EPOLLPRI",

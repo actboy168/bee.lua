@@ -3,6 +3,8 @@
 #include <sys/epoll.h>
 #include <unistd.h>
 
+#include <cerrno>
+
 namespace bee::net {
     static_assert(sizeof(bpoll_event) == sizeof(uint32_t));
     static_assert(sizeof(bpoll_event_t) == sizeof(epoll_event));
@@ -43,6 +45,8 @@ namespace bee::net {
     }
 
     int bpoll_wait(bpoll_handle handle, const span<bpoll_event_t>& events, int timeout) noexcept {
-        return ::epoll_wait(handle, (struct epoll_event*)events.data(), (int)events.size(), timeout);
+        const int n = ::epoll_wait(handle, events.data(), static_cast<int>(events.size()), timeout);
+        // Let the caller handle the interrupt before waiting again.
+        return n == -1 && errno == EINTR ? 0 : n;
     }
 }
