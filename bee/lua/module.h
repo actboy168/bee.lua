@@ -68,9 +68,11 @@ namespace bee::lua {
 #    define BEE_LUA_API extern "C"
 #endif
 
-#define DEFINE_LUAOPEN(name)                 \
-    BEE_LUA_API                              \
-    int luaopen_bee_##name(lua_State* L) {   \
-        return bee::lua_##name ::luaopen(L); \
-    }                                        \
-    static ::bee::lua::callfunc _init_##name(::bee::lua::register_module, "bee." #name, luaopen_bee_##name);
+#define DEFINE_LUAOPEN_AS(name, module, openfn) \
+    BEE_LUA_API                                \
+    int luaopen_bee_##name(lua_State* L) {     \
+        return openfn(L);                      \
+    }                                          \
+    static ::bee::lua::callfunc _init_##name(::bee::lua::register_module, module, luaopen_bee_##name);
+
+#define DEFINE_LUAOPEN(name) DEFINE_LUAOPEN_AS(name, "bee." #name, bee::lua_##name::luaopen)

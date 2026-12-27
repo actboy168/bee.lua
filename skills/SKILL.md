@@ -24,6 +24,7 @@ Lua 扩展库，为 Lua 5.4 / 5.5 提供系统级原生绑定。
 |------|------|------|
 | `bee.platform` | `meta/platform.lua` | 平台/编译器/架构信息（纯数据表） |
 | `bee.filesystem` | `meta/filesystem.lua` | 路径与文件系统操作 |
+| `bee.filesystem.try` | `meta/filesystem_try.lua` | 通过返回值报告错误的文件系统操作 |
 | `bee.serialization` | `meta/serialization.lua` | 进程内序列化（线程和通道传值） |
 | `bee.time` | `meta/time.lua` | 墙钟 / 单调 / 线程 CPU 时间 |
 | `bee.sys` | `meta/sys.lua` | 可执行文件路径、文件锁 |

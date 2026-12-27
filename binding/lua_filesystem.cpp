@@ -108,22 +108,32 @@ namespace bee::lua_filesystem {
 #endif
     }
 
-    [[nodiscard]] static lua::cxx::status pusherror(lua_State* L, std::string_view op, std::error_code ec) {
-        auto msg = std::format("{}", op);
+    [[nodiscard]] static lua::cxx::status pusherror(lua_State* L, std::string_view msg, std::error_code ec) {
+        // Keep the message on top for lua_error. try_result swaps it with the code.
+        lua_pushnil(L);
+        lua_pushinteger(L, ec.value());
         lua::push_sys_error(L, msg, ec.value());
         return lua::cxx::error;
     }
 
     [[nodiscard]] static lua::cxx::status pusherror(lua_State* L, std::string_view op, std::error_code ec, const fs::path& path1) {
-        auto msg = std::format("{}: \"{}\"", op, tostring(path1));
-        lua::push_sys_error(L, msg, ec.value());
-        return lua::cxx::error;
+        return pusherror(L, std::format("{}: \"{}\"", op, tostring(path1)), ec);
     }
 
     [[nodiscard]] static lua::cxx::status pusherror(lua_State* L, std::string_view op, std::error_code ec, const fs::path& path1, const fs::path& path2) {
-        auto msg = std::format("{}: \"{}\", \"{}\"", op, tostring(path1), tostring(path2));
-        lua::push_sys_error(L, msg, ec.value());
-        return lua::cxx::error;
+        return pusherror(L, std::format("{}: \"{}\", \"{}\"", op, tostring(path1), tostring(path2)), ec);
+    }
+
+    static int try_result(lua_State* L, lua::cxx::status result) {
+        if (!result) {
+            lua_insert(L, -2);
+            return 3;
+        }
+        if (result.n == 0) {
+            lua_pushboolean(L, true);
+            return 1;
+        }
+        return result.n;
     }
 
     class path_ref {
@@ -509,41 +519,36 @@ namespace bee::lua_filesystem {
         }
     }
 
-    static int status(lua_State* L) {
-        path_ref p(L, 1);
-        std::error_code ec;
-        lua::newudata<fs::file_status>(L, fs::status(p, ec));
-        return 1;
+    static bool is_missing(std::error_code ec) {
+#if defined(_WIN32)
+        // MSVC also maps invalid names and unreachable network paths to not_found.
+        if (ec.category() == std::system_category()) {
+            return ec.value() == ERROR_FILE_NOT_FOUND || ec.value() == ERROR_PATH_NOT_FOUND || ec.value() == ERROR_DIRECTORY;
+        }
+#endif
+        return ec == std::errc::no_such_file_or_directory || ec == std::errc::not_a_directory;
     }
 
-    static int symlink_status(lua_State* L) {
-        path_ref p(L, 1);
-        std::error_code ec;
-        lua::newudata<fs::file_status>(L, fs::symlink_status(p, ec));
-        return 1;
-    }
+    enum class query { status, symlink_status, exists, is_directory, is_regular_file };
 
-    static int exists(lua_State* L) {
+    template <query Q, bool Try>
+    static int query_status(lua_State* L) {
         path_ref p(L, 1);
         std::error_code ec;
-        auto status = fs::status(p, ec);
-        lua_pushboolean(L, fs::exists(status));
-        return 1;
-    }
-
-    static int is_directory(lua_State* L) {
-        path_ref p(L, 1);
-        std::error_code ec;
-        auto status = fs::status(p, ec);
-        lua_pushboolean(L, fs::is_directory(status));
-        return 1;
-    }
-
-    static int is_regular_file(lua_State* L) {
-        path_ref p(L, 1);
-        std::error_code ec;
-        auto status = fs::status(p, ec);
-        lua_pushboolean(L, fs::is_regular_file(status));
+        constexpr bool link = Q == query::symlink_status;
+        const auto s        = link ? fs::symlink_status(p, ec) : fs::status(p, ec);
+        if (Try && ec && !is_missing(ec)) {
+            return try_result(L, pusherror(L, link ? "symlink_status" : "status", ec, p));
+        }
+        if constexpr (Q == query::exists) {
+            lua_pushboolean(L, fs::exists(s));
+        } else if constexpr (Q == query::is_directory) {
+            lua_pushboolean(L, fs::is_directory(s));
+        } else if constexpr (Q == query::is_regular_file) {
+            lua_pushboolean(L, fs::is_regular_file(s));
+        } else {
+            lua::newudata<fs::file_status>(L, s);
+        }
         return 1;
     }
 
@@ -871,33 +876,42 @@ namespace bee::lua_filesystem {
     using pairs   = pairs_directory<fs::directory_iterator>;
     using pairs_r = pairs_directory<fs::recursive_directory_iterator>;
 
+    template <lua::cxx::func F>
+    static int try_call(lua_State* L) {
+        return try_result(L, F(L));
+    }
+
+    template <bool Try, lua::cxx::func F>
+    static constexpr lua_CFunction call = Try ? try_call<F> : lua::cxx::cfunc<F>;
+
+    template <bool Try>
     static int luaopen(lua_State* L) {
         static luaL_Reg lib[] = {
             { "path", path::constructor },
-            { "status", status },
-            { "symlink_status", symlink_status },
-            { "exists", exists },
-            { "is_directory", is_directory },
-            { "is_regular_file", is_regular_file },
-            { "file_size", lua::cxx::cfunc<file_size> },
-            { "create_directory", lua::cxx::cfunc<create_directory> },
-            { "create_directories", lua::cxx::cfunc<create_directories> },
-            { "rename", lua::cxx::cfunc<rename> },
-            { "remove", lua::cxx::cfunc<remove> },
-            { "remove_all", lua::cxx::cfunc<remove_all> },
-            { "current_path", lua::cxx::cfunc<current_path> },
-            { "copy", lua::cxx::cfunc<copy> },
-            { "copy_file", lua::cxx::cfunc<copy_file> },
-            { "absolute", lua::cxx::cfunc<absolute> },
-            { "canonical", lua::cxx::cfunc<canonical> },
-            { "relative", lua::cxx::cfunc<relative> },
-            { "last_write_time", lua::cxx::cfunc<last_write_time> },
-            { "permissions", lua::cxx::cfunc<permissions> },
-            { "create_symlink", lua::cxx::cfunc<create_symlink> },
-            { "create_directory_symlink", lua::cxx::cfunc<create_directory_symlink> },
-            { "create_hard_link", lua::cxx::cfunc<create_hard_link> },
-            { "temp_directory_path", lua::cxx::cfunc<temp_directory_path> },
-            { "space", lua::cxx::cfunc<space> },
+            { "status", query_status<query::status, Try> },
+            { "symlink_status", query_status<query::symlink_status, Try> },
+            { "exists", query_status<query::exists, Try> },
+            { "is_directory", query_status<query::is_directory, Try> },
+            { "is_regular_file", query_status<query::is_regular_file, Try> },
+            { "file_size", call<Try, file_size> },
+            { "create_directory", call<Try, create_directory> },
+            { "create_directories", call<Try, create_directories> },
+            { "rename", call<Try, rename> },
+            { "remove", call<Try, remove> },
+            { "remove_all", call<Try, remove_all> },
+            { "current_path", call<Try, current_path> },
+            { "copy", call<Try, copy> },
+            { "copy_file", call<Try, copy_file> },
+            { "absolute", call<Try, absolute> },
+            { "canonical", call<Try, canonical> },
+            { "relative", call<Try, relative> },
+            { "last_write_time", call<Try, last_write_time> },
+            { "permissions", call<Try, permissions> },
+            { "create_symlink", call<Try, create_symlink> },
+            { "create_directory_symlink", call<Try, create_directory_symlink> },
+            { "create_hard_link", call<Try, create_hard_link> },
+            { "temp_directory_path", call<Try, temp_directory_path> },
+            { "space", call<Try, space> },
             { "pairs", lua::cxx::cfunc<pairs::ctor> },
             { "pairs_r", lua::cxx::cfunc<pairs_r::ctor> },
             { "copy_options", NULL },
@@ -905,8 +919,7 @@ namespace bee::lua_filesystem {
             { "directory_options", NULL },
             { NULL, NULL },
         };
-        luaL_newlibtable(L, lib);
-        luaL_setfuncs(L, lib, 0);
+        luaL_newlib(L, lib);
 
 #define DEF_ENUM(CLASS, MEMBER)                                      \
     lua_pushinteger(L, static_cast<lua_Integer>(fs::CLASS::MEMBER)); \
@@ -942,7 +955,8 @@ namespace bee::lua_filesystem {
     }
 }
 
-DEFINE_LUAOPEN(filesystem)
+DEFINE_LUAOPEN_AS(filesystem, "bee.filesystem", bee::lua_filesystem::luaopen<false>)
+DEFINE_LUAOPEN_AS(filesystem_try, "bee.filesystem.try", bee::lua_filesystem::luaopen<true>)
 
 namespace bee::lua {
     fs::path& new_path(lua_State* L, fs::path&& path) {

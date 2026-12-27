@@ -1,5 +1,6 @@
 local platform  = require "bee.platform"
 local fs        = require "bee.filesystem"
+local fstry     = require "bee.filesystem.try"
 local lt        = require "ltest"
 local shell     = require "shell"
 local supported = require "supported"
@@ -859,6 +860,66 @@ function test_fs:test_file_size()
     create_file("temp1.txt", "1234567890")
     lt.assertEquals(fs.file_size "temp1.txt", 10)
     fs.remove_all "temp1.txt"
+end
+
+function test_fs:test_try()
+    assert(fs ~= fstry and fs.try == nil)
+    for name, value in pairs(fs) do
+        lt.assertEquals(type(fstry[name]), type(value), name)
+    end
+    for _, name in ipairs { "path", "pairs", "pairs_r", "copy_options", "perm_options", "directory_options" } do
+        lt.assertEquals(fstry[name], fs[name], name)
+    end
+
+    local dir <const> = fstry.path "temp_try"
+    local src <const>, dst <const> = dir / "a", dir / "b"
+    fs.remove_all(dir)
+    lt.assertEquals(fstry.create_directories(dir), true)
+    lt.assertEquals(table.pack(fstry.create_directories(dir)), table.pack(false))
+    lt.assertEquals(fstry.is_directory(dir), true)
+    lt.assertEquals(fstry.exists(src), false)
+    lt.assertEquals(fstry.status(src):type(), "not_found")
+    lt.assertEquals(fstry.symlink_status(src):type(), "not_found")
+    create_file(src, "abc")
+    lt.assertEquals(fstry.is_regular_file(src), true)
+    lt.assertEquals(fstry.file_size(src), 3)
+    lt.assertEquals(table.pack(fstry.rename(src, dst)), table.pack(true))
+    lt.assertEquals(select("#", fs.rename(dst, src)), 0)
+    lt.assertEquals(fstry.copy(src, dst), true)
+    lt.assertEquals(fstry.copy_file(src, dst, fstry.copy_options.skip_existing), false)
+    lt.assertEquals(fstry.remove(dst), true)
+    lt.assertEquals(table.pack(fstry.remove(dst)), table.pack(false))
+    lt.assertEquals(fstry.remove_all(dir), 2)
+    lt.assertEquals(fstry.remove_all(dir), 0)
+end
+
+function test_fs:test_try_errors()
+    local function failed(name, ...)
+        local result, message, code = fstry[name](...)
+        lt.assertNil(result, name)
+        assert(math.type(code) == "integer" and code ~= 0, name)
+        assert(message:find("(sys:" .. code .. ")", 1, true), message)
+        lt.assertErrorMsgEquals(message, fs[name], ...)
+    end
+    local missing <const> = fs.path("temp_try_missing") / "file"
+    failed("file_size", missing)
+    failed("rename", missing, "temp_try_dst")
+    failed("copy_file", missing, "temp_try_dst")
+    failed("last_write_time", missing)
+    failed("current_path", missing)
+    lt.assertError(fstry.remove, "a\0b")
+    lt.assertError(fstry.file_size, {})
+    lt.assertError(fstry.pairs, missing)
+
+    if not isMinGW then
+        local invalid <const> = isWindows and "temp?invalid" or ("x"):rep(8192)
+        for _, name in ipairs { "status", "symlink_status", "exists", "is_directory", "is_regular_file" } do
+            local result, message, code = fstry[name](invalid)
+            lt.assertNil(result, name)
+            assert(type(message) == "string" and math.type(code) == "integer" and code ~= 0)
+            if isWindows then lt.assertEquals(code, 123) end
+        end
+    end
 end
 
 function test_fs:test_invalid_path()
