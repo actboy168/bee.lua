@@ -553,10 +553,10 @@ do
 		return result
 	end
 
-	function async_reply(id, kind, msg)
+	function async_reply(id, kind, msg, session)
 		local group <const> = pending[id]
 		if group._timers then
-			group._timers[id] = nil
+			group._timers[session] = nil
 		end
 		local ok <const> = kind == MESSAGE_RESPONSE
 		if not group._pending or (group._target == ALL and (ok or group._err ~= nil)) then
@@ -607,7 +607,8 @@ do
 		local id <const> = submit(self)
 		session_waiters[session] = id
 		self._timers = self._timers or {}
-		self._timers[id] = session
+		-- timer_cancel marks removed sessions true. Posted replies stay false.
+		self._timers[session] = false
 		return id
 	end
 
@@ -615,9 +616,11 @@ do
 		-- Outstanding RPCs and ready timers keep their sessions until delivery.
 		self._pending, self._err = nil, nil
 		if self._timers then
-			for id, session in pairs(self._timers) do
-				if native.timer_cancel(session) then
-					pending[id], session_waiters[session] = nil, nil
+			native.timer_cancel(self._timers)
+			for session, cancelled in pairs(self._timers) do
+				if cancelled then
+					pending[session_waiters[session]] = nil
+					session_waiters[session] = nil
 				end
 			end
 			self._timers = nil
@@ -991,7 +994,7 @@ local function schedule_message()
 	elseif target == "function" then
 		resume_thread(new_thread(), waiter)
 	else
-		async_reply(waiter, kind, msg)
+		async_reply(waiter, kind, msg, session)
 	end
 end
 

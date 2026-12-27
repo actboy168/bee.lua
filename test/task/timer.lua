@@ -116,6 +116,7 @@ task.fork(function() yielded = true end)
 mixed:wait()
 assert(yielded, "async wait returned before processing its reply")
 mixed:wait()
+task.call(b, "quit")
 
 -- Withdraw timers in arbitrary heap positions, including on error unwind.
 do
@@ -134,11 +135,12 @@ do
     busy(task.sleep, 0)
 end
 
--- send hands off the VM, so the zero timer is ready when its group closes.
--- It counts against the timer limit until the next receive.
+-- The send posts the zero timer. Closing the group must cancel only the
+-- other timer and keep the posted reply charged until the next receive.
 do
     local discard <close> = task.async()
     discard:timer(0)
+    discard:timer(60000)
     task.send(a, "put")
 end
 do
@@ -168,7 +170,6 @@ assert(fired == capacity)
 assert(task.call(a, "count") == before_timers + 1)
 task.sleep(0)
 task.call(a, "quit")
-task.call(b, "quit")
 
 -- Each sleeper has a distant deadline. Move it earlier, let it expire,
 -- then retire alternate services while the distant deadlines are armed.

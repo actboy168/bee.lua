@@ -6,6 +6,7 @@
 #include <bee/task/message.h>
 #include <bee/task/scheduler.h>
 
+#include <algorithm>
 #include <cassert>
 #include <cstdio>
 #include <new>
@@ -152,10 +153,43 @@ namespace bee::task {
         return 0;
     }
 
+    // Mark only alarms removed from the heap. Already queued replies keep
+    // their sessions until recv_message consumes them.
+    void
+    service::cancel_timers(lua_State *L) {
+        lua_pushnil(L);
+        if (!lua_next(L, 1))
+            return;
+        const auto first = lua::checkinteger<session_t>(L, -2);
+        lua_pop(L, 1);
+        if (!lua_next(L, 1)) {
+            // A single RPC timeout only needs one heap removal.
+            lua_pushboolean(L, cancel_timer(first));
+            lua_rawseti(L, 1, first);
+            return;
+        }
+        lua_pop(L, 2);
+        auto end = std::remove_if(alarms_.begin(), alarms_.end(), [this, L](const alarm &a) {
+            const bool found = lua_rawgeti(L, 1, a.session) != LUA_TNIL;
+            lua_pop(L, 1);
+            if (found) {
+                pending_.erase(a.session);
+                lua_pushboolean(L, 1);
+                lua_rawseti(L, 1, a.session);
+            }
+            return found;
+        });
+        if (end != alarms_.end()) {
+            alarms_.erase(end, alarms_.end());
+            std::make_heap(alarms_.begin(), alarms_.end());
+        }
+    }
+
     static int
     timer_cancel(lua_State *L) {
-        lua_pushboolean(L, context(L).self.cancel_timer(lua::checkinteger<session_t>(L, 1)));
-        return 1;
+        luaL_checktype(L, 1, LUA_TTABLE);
+        context(L).self.cancel_timers(L);
+        return 0;
     }
 
     static int

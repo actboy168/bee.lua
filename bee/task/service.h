@@ -66,7 +66,7 @@ namespace bee::task {
         void resume();
         int recv_message(lua_State *L);
         bool add_timer(session_t session, unsigned delay_ms, bool immediate);
-        bool cancel_timer(session_t session) noexcept;
+        void cancel_timers(lua_State *L);
 
         // The scheduler serializes event access and changes to the ready queue.
         bool wakeup() noexcept;
@@ -89,6 +89,7 @@ namespace bee::task {
             return inbox_.size() + reserved_.size() + count <= kQueueCapacity;
         }
         void post_alarm();
+        bool cancel_timer(session_t session) noexcept;
         void enqueue(message::ptr &&msg) noexcept;
 
         struct close_vm {
