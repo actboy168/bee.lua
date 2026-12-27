@@ -44,6 +44,7 @@ end
 require "test_serialization"
 require "test_filesystem"
 require "test_thread"
+require "test_task"
 require "test_subprocess"
 require "test_socket"
 require "test_tls"
