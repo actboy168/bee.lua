@@ -12,21 +12,23 @@ local function run(name)
         cwd = root, stdout = true, stderr = "stdout", hideWindow = true,
     })
     assert(sp.select({proc}, 60000))
-    if proc:is_running() then
+    local timed_out <const> = proc:is_running()
+    if timed_out then
         proc:kill()
-        proc:wait()
-        error(name .. " did not terminate")
     end
     local status <const> = proc:wait()
     local output <const> = proc.stdout:read "a"
     proc:detach()
+    if timed_out then
+        error(name .. " did not terminate\n" .. output)
+    end
     assert(status == 0 and output:find(": OK", 1, true), output)
     assert(not output:find("stack traceback", 1, true), output)
     assert(not output:find("Unknown response session", 1, true), output)
 end
 
 for _, name in ipairs {
-    "root_startup", "flow_control", "rpc_dispatch", "wait", "worker_wakeup", "logging", "socket", "httpc",
+    "root_startup", "flow_control", "timer", "rpc_dispatch", "wait", "worker_wakeup", "logging", "socket", "httpc",
 } do
     tests["test_" .. name] = function()
         run(name)

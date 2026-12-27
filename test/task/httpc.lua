@@ -216,13 +216,11 @@ assert(not ok and err.kind == "protocol" and err.message == "Invalid HTTP respon
 group:wait()
 http.clear_pool()
 
--- Bind without listening so the port is unavailable throughout the RPC.
+-- The listener above is closed. A bound, non-listening socket can silently
+-- drop the SYN on BSD instead of refusing the connection.
 do
-    local fd <close> = assert(require("bee.socket").create("tcp"))
-    assert(fd:bind(host, 0))
-    local _, port = fd:info("socket"):value()
     local service = task.spawn("httpc", "request")
-    local ok, err = pcall(task.call, service, "request", "GET", host .. ":" .. port, "/")
+    local ok, err = pcall(task.call, service, "request", "GET", address, "/")
     task.send(service, "quit")
     assert(not ok and err.kind == "connect" and math.type(err.code) == "integer" and err.code ~= 0)
     assert(tostring(err):find(err.message, 1, true))
