@@ -106,13 +106,14 @@ namespace bee::net::socket {
         return false;
     }
 
-    status u_connect(fd_t s, const endpoint& ep) noexcept {
+    bool u_resolve(const endpoint& ep, endpoint& target) noexcept {
         uint16_t tcpport = 0;
         if (!read_tcp_port(ep, tcpport)) {
             ::WSASetLastError(WSAECONNREFUSED);
-            return status::failed;
+            return false;
         }
-        return socket::connect(s, endpoint::from_localhost(tcpport));
+        target = endpoint::from_localhost(tcpport);
+        return true;
     }
 
     bool u_bind(fd_t s, const endpoint& ep) {

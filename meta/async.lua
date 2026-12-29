@@ -36,7 +36,7 @@ end
 function asfd:writebuf(fd, udata)
 end
 
----提交异步accept操作
+---提交异步 accept 操作，支持 TCP 和 Unix 域套接字。
 ---@param listen_fd bee.socket.fd 监听 socket 对象
 ---@param udata any 用户自定义数据，completion 时原样返回
 ---@return boolean? # 成功返回true，失败返回nil
@@ -47,6 +47,7 @@ end
 
 ---提交异步连接。提交成功后，即使调用 cancel，也会收到且只收到一次 OP_CONNECT。
 ---取消成功时状态为 CANCEL，若连接已完成则返回原结果。
+---连接 Unix 域套接字时使用 submit_connect(fd, socket.endpoint("unix", path), udata)。
 ---@param fd bee.socket.fd socket 对象
 ---@param host string 目标主机名或IP地址
 ---@param port integer 目标端口号
@@ -90,7 +91,7 @@ end
 ---提交异步 poll 操作
 ---仅监听 fd 的可读性，不消费任何数据。当 fd 变为可读时产生一次 completion。
 ---适用于监听 channel 的 ev fd，收到通知后由调用方自行调用 channel:pop() 消费数据。
----@param fd bee.socket.fd socket 对象（或 channel:fd() 返回的 fd）
+---@param fd bee.socket.fd|lightuserdata socket 对象或 channel:fd() 返回的 fd
 ---@param udata any 用户自定义数据，completion 时原样返回
 ---@return boolean? # 成功返回true，失败返回nil
 ---@return string? # 错误消息
@@ -112,10 +113,11 @@ function event:set()
 end
 
 ---将 socket 或事件关联到当前异步 I/O 实例。
----Windows 上的 socket 需要在首次提交 I/O 前关联。
+---Windows 上的 socket 和通道 fd 需要在首次提交 I/O 前关联，重复关联到同一实例会成功。
+---Windows 上由 OP_ACCEPT 返回的 socket 已关联到当前实例，关闭前无法转移到其他实例。
 ---一个实例可同时监听多个事件，每个事件同一时刻只能关联一个实例。
 ---每次通知由 wait 或 poll 返回 OP_EVENT、udata、SUCCESS、0、0，关联持续到 cancel 或 stop。
----@param fd bee.socket.fd socket 对象
+---@param fd bee.socket.fd|lightuserdata socket 对象或 channel:fd() 返回的 fd
 ---@overload fun(self: bee.async.fd, ev: bee.async.event, udata?: any): boolean
 ---@return boolean # 关联成功时返回 true，重复关联事件或关联失败时返回 false
 function asfd:associate(fd)
@@ -124,7 +126,7 @@ end
 ---取消 socket 上的待处理 I/O，或解除事件与当前实例的关联。
 ---已提交的读写在取出完成通知前仍占用缓冲区，已完成的操作可能返回原结果。
 ---尚未由 wait 或 poll 取出的事件保留置位状态，可以重新关联。
----@param fd bee.socket.fd|bee.async.event
+---@param fd bee.socket.fd|lightuserdata|bee.async.event socket 对象、channel:fd() 返回的 fd 或事件
 function asfd:cancel(fd)
 end
 

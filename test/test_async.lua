@@ -328,6 +328,69 @@ function m.test_tcp_connect()
     assert(as:poll()() == nil)
 end
 
+function m.test_unix_accept_connect()
+    local path = "test_async.unixsock"
+    local cleanup <close> = setmetatable({}, { __close = function() os.remove(path) end })
+    local as <close> = assert(async.create(1))
+    local server <close> = SimpleServer(as, "unix", path)
+    local ep = assert(socket.endpoint("unix", path))
+    for _, queued in ipairs { false, true } do
+        local client <close> = assert(socket.create "unix")
+        assert(as:associate(client))
+        if not queued then
+            assert(as:submit_accept(server, "accept"))
+        end
+        assert(as:submit_connect(client, ep, "connect"))
+        local accepted, connected
+        for _ = 1, 2 do
+            local op, token, status, data, err = wait_completion(as)
+            assert(status == SUCCESS and err == 0)
+            if op == async.OP_ACCEPT then
+                assert(token == "accept" and not accepted)
+                accepted = lt.assertIsUserdata(data)
+            else
+                assert(op == async.OP_CONNECT and token == "connect" and not connected)
+                connected = true
+                if queued then
+                    assert(as:submit_accept(server, "accept"))
+                end
+            end
+        end
+        local peer <close> = assert(accepted)
+        assert(connected and client:status() and peer:status())
+        local rb = as:readbuf(peer, 16, "read")
+        local wb = as:writebuf(client, "write")
+        assert(rb:submit())
+        wb:write("x")
+        assert(wb:submit())
+        local seen = {}
+        for _ = 1, 2 do
+            local op, token, status = wait_completion(as)
+            assert(status == SUCCESS)
+            seen[token] = op
+        end
+        assert(seen.read == async.OP_READ and seen.write == async.OP_WRITE)
+        assert(rb:read() == "x")
+        assert(as:poll()() == nil)
+    end
+end
+
+function m.test_unix_connect_error()
+    local as <close> = assert(async.create(1))
+    local client <close> = assert(socket.create "unix")
+    assert(as:associate(client))
+    local ep = assert(socket.endpoint("unix", "test_async_missing.unixsock"))
+    local ok, _, code = as:submit_connect(client, ep, "missing")
+    if ok then
+        local op, token, status, _, err = wait_completion(as)
+        assert(op == async.OP_CONNECT and token == "missing")
+        assert(status == ERROR and err ~= 0)
+    else
+        assert(code and code ~= 0)
+    end
+    assert(as:poll()() == nil)
+end
+
 function m.test_tcp_connect_cancel()
     local as <close> = assert(async.create(1))
     local listener <close> = SimpleServer(as, "tcp", "127.0.0.1", 0)
@@ -705,6 +768,64 @@ function m.test_readline()
 end
 
 if platform.os == "windows" then
+    function m.test_socket_association()
+        local as <close> = assert(async.create())
+        local other <close> = assert(async.create())
+        local weak = setmetatable({}, { __mode = "v" })
+        do
+            local fd = assert(socket.create "tcp")
+            weak[1] = fd
+            assert(as:associate(fd))
+            assert(as:associate(fd))
+            assert(not other:associate(fd))
+            assert(fd:close())
+        end
+        collectgarbage "collect"
+        collectgarbage "collect"
+        assert(weak[1] == nil)
+
+        -- Windows can immediately recycle the numeric handle of the closed fd.
+        local server <close> = assert(socket.create "tcp")
+        assert(server:bind("127.0.0.1", 0))
+        assert(server:listen())
+        local ok, _, err = as:submit_accept(server, "unassociated")
+        assert(ok == nil and err ~= 0)
+        assert(other:associate(server))
+        assert(not as:associate(server))
+        assert(not as:submit_accept(server, "wrong loop"))
+        assert(other:submit_accept(server, "right loop"))
+        as:cancel(server)
+        local client <close> = SimpleClient(as, "tcp", server:info "socket")
+        local op, token, status, data = wait_completion(other)
+        assert(op == async.OP_ACCEPT and token == "right loop" and status == SUCCESS)
+        local peer <close> = data
+        assert(other:associate(peer))
+        assert(not as:associate(peer))
+        assert(not as:submit_poll(peer, "wrong loop"))
+        assert(other:stop())
+        assert(not other:associate(server))
+        assert(not other:submit_accept(server, "stopped"))
+    end
+
+    function m.test_stop_pending_accept()
+        local as <close> = assert(async.create())
+        local server <close> = SimpleServer(as, "tcp", "127.0.0.1", 0)
+        assert(as:submit_accept(server, "cancel"))
+        as:cancel(server)
+        local op, token, status = wait_completion(as)
+        assert(op == async.OP_ACCEPT and token == "cancel" and status == CANCEL)
+        assert(as:submit_accept(server, "stop"))
+        assert(as:stop())
+        -- A stopped loop must not consume the listener's next connection.
+        local other <close> = assert(async.create())
+        local client <close> = SimpleClient(other, "tcp", server:info "socket")
+        local sel <close> = select.create()
+        assert(sel:event_add(server, select.SELECT_READ))
+        sel:wait(1000)
+        local peer <close> = assert(server:accept())
+        assert(client:status() and peer:status())
+    end
+
     function m.test_stop_pending_read()
         for _, stop in ipairs { true, false } do
             local as = assert(async.create())
@@ -835,6 +956,16 @@ function m.test_submit_poll_channel()
     local as <close> = assert(async.create(64))
     assert(as:associate(ch:fd()))
 
+    if platform.os == "windows" then
+        assert(as:associate(ch:fd()))
+        assert(as:submit_poll(ch:fd(), "cancel"))
+        as:cancel(ch:fd())
+        as:cancel(ch:fd())
+        local op, token, status = wait_completion(as)
+        assert(op == async.OP_POLL and token == "cancel" and status == CANCEL)
+        assert(as:poll()() == nil)
+    end
+
     -- 提交 poll 请求，token 为 table
     local poll_tok = { ch = "poll_test_ch" }
     lt.assertEquals(as:submit_poll(ch:fd(), poll_tok), true)
@@ -865,6 +996,7 @@ function m.test_submit_poll_channel()
     lt.assertEquals(msg, "hello")
     lt.assertEquals(num, 42)
 
+    as:cancel(ch:fd())
     channel.destroy "poll_test_ch"
 end
 

@@ -9,6 +9,7 @@
 #include <bee/async/async_win.h>
 #include <bee/net/endpoint.h>
 #include <bee/net/socket.h>
+#include <bee/net/uds_win.h>
 #include <bee/utility/dynarray.h>
 
 #include <cstring>
@@ -18,18 +19,8 @@
 // RtlNtStatusToDosError is in ntdll but not declared in standard MinGW headers.
 extern "C" ULONG WINAPI RtlNtStatusToDosError(NTSTATUS Status);
 
-// AcceptEx and ConnectEx are Winsock extension functions loaded dynamically via
-// WSAIoctl(SIO_GET_EXTENSION_FUNCTION_POINTER).  We declare only the GUIDs and
-// function-pointer typedefs we need so that MSWSock.h is not required.
-typedef BOOL(PASCAL* LPFN_ACCEPTEX)(SOCKET, SOCKET, PVOID, DWORD, DWORD, DWORD, LPDWORD, LPOVERLAPPED);
-typedef BOOL(PASCAL* LPFN_CONNECTEX)(SOCKET, const sockaddr*, int, PVOID, DWORD, LPDWORD, LPOVERLAPPED);
-static const GUID k_WSAID_ACCEPTEX  = { 0xb5367df1, 0xcbac, 0x11cf, { 0x95, 0xca, 0x00, 0x80, 0x5f, 0x48, 0xa1, 0x92 } };
-static const GUID k_WSAID_CONNECTEX = { 0x25a207b9, 0xddf3, 0x4660, { 0x8e, 0xe9, 0x76, 0xe5, 0x8c, 0x74, 0x06, 0x3e } };
-
-
 namespace bee::async {
 
-    // sizeof(OVERLAPPED) is 32 on both x86 and x64.
     static_assert(sizeof(OVERLAPPED) <= sizeof(async::overlapped_ext::overlapped), "overlapped_ext::overlapped buffer is too small");
 
     static inline OVERLAPPED* as_ov(async::overlapped_ext* ext) {
@@ -47,21 +38,18 @@ namespace bee::async {
     }
 
     async::async()
-        : m_iocp(nullptr)
-        , m_connectex(nullptr)
-        , m_acceptex(nullptr) {
-        m_iocp = CreateIoCompletionPort(INVALID_HANDLE_VALUE, nullptr, 0, 0);
+        : m_iocp(CreateIoCompletionPort(INVALID_HANDLE_VALUE, nullptr, 0, 0)) {
+    }
 
-        // Load ConnectEx and AcceptEx at startup using a temporary socket.
-        SOCKET tmp = WSASocketW(AF_INET, SOCK_STREAM, IPPROTO_TCP, nullptr, 0, WSA_FLAG_OVERLAPPED);
-        if (tmp != INVALID_SOCKET) {
-            DWORD bytes         = 0;
-GUID guid_connectex = WSAID_CONNECTEX;
-            WSAIoctl(tmp, SIO_GET_EXTENSION_FUNCTION_POINTER, &guid_connectex, sizeof(guid_connectex), &m_connectex, sizeof(m_connectex), &bytes, nullptr, nullptr);
-GUID guid_acceptex = WSAID_ACCEPTEX;
-            WSAIoctl(tmp, SIO_GET_EXTENSION_FUNCTION_POINTER, &guid_acceptex, sizeof(guid_acceptex), &m_acceptex, sizeof(m_acceptex), &bytes, nullptr, nullptr);
-            closesocket(tmp);
+    // Extension functions belong to the socket's Winsock provider.
+    template <typename T>
+    static T get_extension(SOCKET fd, GUID id) {
+        T fn        = nullptr;
+        DWORD bytes = 0;
+        if (WSAIoctl(fd, SIO_GET_EXTENSION_FUNCTION_POINTER, &id, sizeof(id), &fn, sizeof(fn), &bytes, nullptr, nullptr) != 0) {
+            return nullptr;
         }
+        return fn;
     }
 
     async::~async() {
@@ -87,21 +75,10 @@ GUID guid_acceptex = WSAID_ACCEPTEX;
     }
 
     bool async::associate(net::fd_t fd) {
+        if (!m_iocp || fd == net::retired_fd) return false;
         auto* h = reinterpret_cast<HANDLE>(fd);
-        if (CreateIoCompletionPort(h, static_cast<HANDLE>(m_iocp), 0, 0) != m_iocp) {
-            // ERROR_INVALID_PARAMETER means the handle is already associated with
-            // this same IOCP (e.g. the listen socket used across multiple accepts).
-            // Any other error is a real failure.
-            if (GetLastError() != ERROR_INVALID_PARAMETER) {
-                return false;
-            }
-            // Already associated: notification modes already set, nothing more to do.
-            return true;
-        }
-        // Newly associated: skip IOCP notification on synchronous completion and
-        // skip setting the handle event — all completions come through the IOCP.
-        SetFileCompletionNotificationModes(h, FILE_SKIP_COMPLETION_PORT_ON_SUCCESS | FILE_SKIP_SET_EVENT_ON_HANDLE);
-        return true;
+        if (CreateIoCompletionPort(h, m_iocp, 0, 0) != m_iocp) return false;
+        return SetFileCompletionNotificationModes(h, FILE_SKIP_COMPLETION_PORT_ON_SUCCESS | FILE_SKIP_SET_EVENT_ON_HANDLE) != FALSE;
     }
 
     // Re-opens a file handle with FILE_FLAG_OVERLAPPED and associates it with
@@ -198,48 +175,57 @@ GUID guid_acceptex = WSAID_ACCEPTEX;
         return true;
     }
 
-    bool async::submit_accept(net::fd_t listen_fd, uint64_t request_id) {
-        // Query the address family of the listen socket so the accept socket matches.
-        net::endpoint ep;
-        int af = AF_INET;
-        if (net::socket::getsockname(listen_fd, ep)) {
-            if (ep.get_family() == net::family::inet6) {
-                af = AF_INET6;
+    static io_completion finish_accept(const async::overlapped_ext& ext, int error) {
+        SOCKET accepted = ext.accept_sock;
+        SOCKET listener = ext.listen_sock;
+        if (!error) {
+            // Inherit the listener's properties so getsockname/getpeername/shutdown work.
+            unsigned long nonblock = 1;
+            if (setsockopt(accepted, SOL_SOCKET, SO_UPDATE_ACCEPT_CONTEXT, reinterpret_cast<const char*>(&listener), sizeof(listener)) == 0 &&
+                ioctlsocket(accepted, FIONBIO, &nonblock) == 0) {
+                return { ext.request_id, async_status::success, async_op::accept, accepted, 0 };
             }
+            error = WSAGetLastError();
         }
-        SOCKET accept_sock = WSASocketW(af, SOCK_STREAM, IPPROTO_TCP, nullptr, 0, WSA_FLAG_OVERLAPPED);
-        if (accept_sock == INVALID_SOCKET) {
-            return false;
-        }
-        // Associate the newly-created accept socket with the IOCP.
-        if (!associate(static_cast<net::fd_t>(accept_sock))) {
-            closesocket(accept_sock);
-            return false;
-        }
+        closesocket(accepted);
+        const auto status = error == ERROR_OPERATION_ABORTED ? async_status::cancel : async_status::error;
+        return { ext.request_id, status, async_op::accept, 0, error };
+    }
 
-        auto ext = std::make_unique<overlapped_ext>();
-        memset(ext->overlapped, 0, sizeof(ext->overlapped));
-        memset(ext->addr_buf, 0, sizeof(ext->addr_buf));
+    bool async::submit_accept(net::fd_t listen_fd, uint64_t request_id) {
+        auto fn = get_extension<LPFN_ACCEPTEX>(listen_fd, WSAID_ACCEPTEX);
+        if (!fn) return false;
+
+        net::endpoint ep;
+        if (!net::socket::getsockname(listen_fd, ep)) return false;
+        using net::socket::protocol;
+        const auto family = ep.get_family();
+        const auto proto  = family == net::family::unix ? protocol::unix : family == net::family::inet6 ? protocol::tcp6 : protocol::tcp;
+        const auto accept_fd = net::socket::open(proto);
+        if (accept_fd == net::retired_fd) return false;
+
+        auto ext         = std::make_unique<overlapped_ext>();
         ext->request_id  = request_id;
         ext->type        = overlapped_ext::op_accept;
-        ext->accept_sock = static_cast<uintptr_t>(accept_sock);
-        ext->listen_sock = static_cast<uintptr_t>(static_cast<SOCKET>(listen_fd));
+        ext->accept_sock = accept_fd;
+        ext->listen_sock = listen_fd;
 
-        if (!m_acceptex) {
-            closesocket(accept_sock);
-            return false;
+        DWORD bytes = 0;
+        if (associate(accept_fd)) {
+            if (fn(listen_fd, accept_fd, ext->addr_buf, 0, overlapped_ext::kAddrSlotSize, overlapped_ext::kAddrSlotSize, &bytes, as_ov(ext.get()))) {
+                m_sync_completions.push_back(finish_accept(*ext, 0));
+                return true;
+            }
+            if (WSAGetLastError() == WSA_IO_PENDING) {
+                m_pending_sockets.insert(as_ov(ext.get()), listen_fd);
+                ext.release();  // ownership transferred to IOCP
+                return true;
+            }
         }
-        // AcceptEx output buffer: local addr slot + remote addr slot.
-        // dwReceiveDataLength = 0 (no data prefix).
-        auto fn_acceptex     = reinterpret_cast<LPFN_ACCEPTEX>(m_acceptex);
-        DWORD bytes_received = 0;
-        BOOL ok              = fn_acceptex(static_cast<SOCKET>(listen_fd), accept_sock, ext->addr_buf, 0, overlapped_ext::kAddrSlotSize, overlapped_ext::kAddrSlotSize, &bytes_received, reinterpret_cast<LPOVERLAPPED>(as_ov(ext.get())));
-        if (!ok && WSAGetLastError() != WSA_IO_PENDING) {
-            closesocket(accept_sock);
-            return false;
-        }
-        ext.release();  // ownership transferred to IOCP
-        return true;
+        const int error = WSAGetLastError();
+        closesocket(accept_fd);
+        WSASetLastError(error);
+        return false;
     }
 
     static io_completion finish_connect(const async::overlapped_ext& ext) {
@@ -250,37 +236,39 @@ GUID guid_acceptex = WSAID_ACCEPTEX;
     }
 
     bool async::submit_connect(net::fd_t fd, const net::endpoint& ep, uint64_t request_id) {
-        auto ext = std::make_unique<overlapped_ext>();
-        memset(ext->overlapped, 0, sizeof(ext->overlapped));
+        if (ep.get_family() == net::family::unix && !net::socket::supportUnixDomainSocket()) {
+            net::endpoint target;
+            if (!net::socket::u_resolve(ep, target)) return false;
+            return submit_connect(fd, target, request_id);
+        }
+
+        auto fn = get_extension<LPFN_CONNECTEX>(fd, WSAID_CONNECTEX);
+        if (!fn) return false;
+
+        // ConnectEx needs a bound socket. A zero address is a wildcard for IP
+        // and an unnamed local address for AF_UNIX. Preserve an explicit bind.
+        net::endpoint local;
+        local.out_addr()->sa_family = ep.addr()->sa_family;
+        if (::bind(fd, local.addr(), ep.addrlen()) != 0) {
+            const int error = WSAGetLastError();
+            if (error != WSAEINVAL || !net::socket::getsockname(fd, local)) {
+                WSASetLastError(error);
+                return false;
+            }
+        }
+
+        auto ext         = std::make_unique<overlapped_ext>();
         ext->request_id  = request_id;
         ext->type        = overlapped_ext::op_connect;
-        ext->accept_sock = static_cast<uintptr_t>(static_cast<SOCKET>(fd));  // reuse accept_sock to store connect fd
-
-        // ConnectEx requires a pre-bound socket.
-        // Bind to the appropriate wildcard address matching the endpoint family.
-        if (ep.get_family() == net::family::inet6) {
-            sockaddr_in6 bind_addr {};
-            bind_addr.sin6_family = AF_INET6;
-            bind(static_cast<SOCKET>(fd), reinterpret_cast<sockaddr*>(&bind_addr), sizeof(bind_addr));
-        } else {
-            sockaddr_in bind_addr {};
-            bind_addr.sin_family      = AF_INET;
-            bind_addr.sin_addr.s_addr = INADDR_ANY;
-            bind(static_cast<SOCKET>(fd), reinterpret_cast<sockaddr*>(&bind_addr), sizeof(bind_addr));
-        }
-
-        if (!m_connectex) {
-            return false;
-        }
-        auto fn_connectex = reinterpret_cast<LPFN_CONNECTEX>(m_connectex);
-        BOOL ok           = fn_connectex(static_cast<SOCKET>(fd), ep.addr(), ep.addrlen(), nullptr, 0, nullptr, reinterpret_cast<LPOVERLAPPED>(as_ov(ext.get())));
-        if (ok) {
+        ext->accept_sock = fd;
+        if (fn(fd, ep.addr(), ep.addrlen(), nullptr, 0, nullptr, as_ov(ext.get()))) {
             m_sync_completions.push_back(finish_connect(*ext));
             return true;
         }
         if (WSAGetLastError() != WSA_IO_PENDING) {
             return false;
         }
+        m_pending_sockets.insert(as_ov(ext.get()), fd);
         ext.release();  // ownership transferred to IOCP
         return true;
     }
@@ -346,6 +334,7 @@ GUID guid_acceptex = WSAID_ACCEPTEX;
         if (WSAGetLastError() != WSA_IO_PENDING) {
             return false;
         }
+        m_pending_sockets.insert(as_ov(ext.get()), fd);
         ext.release();  // ownership transferred to IOCP
         return true;
     }
@@ -385,31 +374,7 @@ GUID guid_acceptex = WSAID_ACCEPTEX;
         }
 
         if (ext->type == async::overlapped_ext::op_accept) {
-            if (err == 0) {
-                SOCKET as = static_cast<SOCKET>(ext->accept_sock);
-                SOCKET ls = static_cast<SOCKET>(ext->listen_sock);
-                // Inherit listen socket properties so getsockname/getpeername/shutdown work.
-                if (setsockopt(as, SOL_SOCKET, SO_UPDATE_ACCEPT_CONTEXT, reinterpret_cast<const char*>(&ls), sizeof(ls)) != 0) {
-                    closesocket(as);
-                    c.status     = async_status::error;
-                    c.error_code = static_cast<int>(WSAGetLastError());
-                    return c;
-                }
-                // Set non-blocking to match bee.socket.accept behaviour.
-                unsigned long nonblock = 1;
-                if (ioctlsocket(as, FIONBIO, &nonblock) != 0) {
-                    closesocket(as);
-                    c.status     = async_status::error;
-                    c.error_code = static_cast<int>(WSAGetLastError());
-                    return c;
-                }
-                c.status            = async_status::success;
-                c.bytes_transferred = ext->accept_sock;  // new fd
-            } else {
-                closesocket(static_cast<SOCKET>(ext->accept_sock));
-                c.status     = async_status::error;
-                c.error_code = static_cast<int>(err);
-            }
+            return finish_accept(*ext, static_cast<int>(err));
         } else if (err != 0) {
             c.status     = err == ERROR_OPERATION_ABORTED ? async_status::cancel : async_status::error;
             c.error_code = static_cast<int>(err);
@@ -462,6 +427,7 @@ GUID guid_acceptex = WSAID_ACCEPTEX;
                 if (entries[i].lpOverlapped && entries[i].lpCompletionKey == native_key) {
                     if (finish_native(entries[i], completions[count])) ++count;
                 } else if (entries[i].lpOverlapped) {
+                    m_pending_sockets.erase(entries[i].lpOverlapped);
                     completions[count++] = make_completion(entries[i]);
                 } else if (complete_event(entries[i].lpCompletionKey, completions[count])) {
                     ++count;
@@ -476,17 +442,23 @@ GUID guid_acceptex = WSAID_ACCEPTEX;
     void async::stop() {
         if (!m_iocp) return;
         close_events();
+        for (const auto& c : m_sync_completions) {
+            if (c.op == async_op::accept && c.status == async_status::success) {
+                closesocket(c.bytes_transferred);
+            }
+        }
         m_sync_completions.clear();
 
-        // Drain all completion notifications so every overlapped_ext is freed.
-        // After CancelIoEx the cancelled operations will complete with
-        // ERROR_OPERATION_ABORTED; we just need to delete each ext.
+        // The caller still owns the sockets. Cancel only our outstanding
+        // requests and keep their storage alive until IOCP returns them.
+        for (auto [ov, fd] : m_pending_sockets) {
+            CancelIoEx(reinterpret_cast<HANDLE>(fd), ov);
+        }
         static constexpr ULONG kDrainBatch = 64;
         OVERLAPPED_ENTRY entries[kDrainBatch];
         for (;;) {
-            // Every source has already detached and requested cancellation.
-            ULONG count = 0;
-            const DWORD timeout = m_native_pending ? INFINITE : 0;
+            ULONG count         = 0;
+            const DWORD timeout = m_native_pending || !m_pending_sockets.empty() ? INFINITE : 0;
             if (!GetQueuedCompletionStatusEx(m_iocp, entries, kDrainBatch, &count, timeout, FALSE)) break;
             for (ULONG i = 0; i < count; ++i) {
                 if (!entries[i].lpOverlapped) continue;
@@ -495,6 +467,7 @@ GUID guid_acceptex = WSAID_ACCEPTEX;
                     finish_native(entries[i], ignored);
                     continue;
                 }
+                m_pending_sockets.erase(entries[i].lpOverlapped);
                 std::unique_ptr<async::overlapped_ext> ext(
                     reinterpret_cast<async::overlapped_ext*>(entries[i].lpOverlapped)
                 );

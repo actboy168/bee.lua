@@ -34,7 +34,7 @@ namespace bee::net::socket {
 #if defined(_WIN32)
     static_assert(sizeof(SOCKET) == sizeof(fd_t));
 
-    static bool supportUnixDomainSocket() noexcept {
+    bool supportUnixDomainSocket() noexcept {
         static bool support = u_support();
         return support;
     }
@@ -290,7 +290,9 @@ namespace bee::net::socket {
     status connect(fd_t s, const endpoint& ep) noexcept {
 #if defined(_WIN32)
         if (!supportUnixDomainSocket() && ep.addr()->sa_family == AF_UNIX) {
-            return u_connect(s, ep);
+            endpoint target;
+            if (!u_resolve(ep, target)) return status::failed;
+            return socket::connect(s, target);
         }
 #endif
         const int ok = ::connect(s, ep.addr(), ep.addrlen());

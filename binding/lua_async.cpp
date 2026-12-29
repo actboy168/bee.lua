@@ -199,6 +199,35 @@ namespace bee::lua_async {
     enum buffer_slot { loop = 1, socket, token, strings };
     static constexpr int pending_buffers = 3;  // uservalue of lua_async
 
+#if defined(_WIN32)
+    // The module shares one weak socket -> loop table through each loop's
+    // uservalue. A recycled socket handle is not the same socket userdata.
+    static constexpr int socket_owners = 4;
+
+    static void set_socket_owner(lua_State* L, int loop, int socket) {
+        socket = lua_absindex(L, socket);
+        lua_getiuservalue(L, loop, socket_owners);
+        lua_pushvalue(L, socket);
+        lua_pushvalue(L, loop);
+        lua_rawset(L, -3);
+        lua_pop(L, 1);
+    }
+
+    static bool owns_socket(lua_State* L, int loop, int socket) {
+        loop   = lua_absindex(L, loop);
+        socket = lua_absindex(L, socket);
+        if (lua_getiuservalue(L, loop, socket_owners) == LUA_TNIL) {
+            lua_pop(L, 1);
+            return false;
+        }
+        lua_pushvalue(L, socket);
+        lua_rawget(L, -2);
+        const bool owned = lua_rawequal(L, -1, loop);
+        lua_pop(L, 2);
+        return owned;
+    }
+#endif
+
     static net::fd_t buffer_fd(lua_State* L, int idx) {
         lua_getiuservalue(L, idx, buffer_slot::socket);
         const auto fd = lua_socket::checkfd(L, -1);
@@ -295,6 +324,9 @@ namespace bee::lua_async {
         case async::async_op::accept:
             if (c.status == async::async_status::success) {
                 lua_socket::newfd(L, static_cast<net::fd_t>(c.bytes_transferred));
+#if defined(_WIN32)
+                set_socket_owner(L, lua_upvalueindex(1), -1);
+#endif
             } else {
                 lua_pushinteger(L, 0);
             }
@@ -365,6 +397,9 @@ namespace bee::lua_async {
         auto& as     = lua::checkudata<lua_async>(L, 1);
         net::fd_t fd = lua_socket::checkfd(L, 2);
         luaL_checkany(L, 3);
+#if defined(_WIN32)
+        if (!owns_socket(L, 1, 2)) return lua::return_socket_error(L, "submit_accept", WSAEINVAL);
+#endif
         uint64_t id = pin_udata(L, as, 3);
         if (!as.handle->submit_accept(fd, id)) {
             const int err = lua::last_net_error();
@@ -378,6 +413,9 @@ namespace bee::lua_async {
     static int async_submit_connect(lua_State* L) {
         auto& as     = lua::checkudata<lua_async>(L, 1);
         net::fd_t fd = lua_socket::checkfd(L, 2);
+#if defined(_WIN32)
+        if (!owns_socket(L, 1, 2)) return lua::return_socket_error(L, "submit_connect", WSAEINVAL);
+#endif
         net::endpoint stack_ep;
         const net::endpoint* ep_ptr;
         int udata_idx;
@@ -451,6 +489,9 @@ namespace bee::lua_async {
         auto& as     = lua::checkudata<lua_async>(L, 1);
         net::fd_t fd = checkfd_any(L, 2);
         luaL_checkany(L, 3);
+#if defined(_WIN32)
+        if (!owns_socket(L, 1, 2)) return lua::return_socket_error(L, "submit_poll", WSAEINVAL);
+#endif
         uint64_t id = pin_udata(L, as, 3);
         if (!as.handle->submit_poll(fd, id)) {
             const int err = lua::last_net_error();
@@ -533,7 +574,14 @@ namespace bee::lua_async {
 #if defined(_WIN32)
         auto& as     = lua::checkudata<lua_async>(L, 1);
         net::fd_t fd = checkfd_any(L, 2);
-        lua_pushboolean(L, as.handle->associate(fd) ? 1 : 0);
+        // Try the OS first. A channel:fd() is a light userdata whose handle
+        // may have been recycled since the previous association.
+        if (as.handle->associate(fd)) {
+            set_socket_owner(L, 1, 2);
+            lua_pushboolean(L, 1);
+        } else {
+            lua_pushboolean(L, fd != net::retired_fd && GetLastError() == ERROR_INVALID_PARAMETER && owns_socket(L, 1, 2));
+        }
 #else
         lua_pushboolean(L, 1);
 #endif
@@ -577,7 +625,11 @@ namespace bee::lua_async {
             lua_rawset(L, -3);
             return 0;
         }
-        as.handle->cancel(lua_socket::checkfd(L, 2));
+        const auto fd = checkfd_any(L, 2);
+#if defined(_WIN32)
+        if (!owns_socket(L, 1, 2)) return 0;
+#endif
+        as.handle->cancel(fd);
         return 0;
     }
 
@@ -598,7 +650,7 @@ namespace bee::lua_async {
             }
             lua_pop(L, 1);
         }
-        while (pending) {
+        while (pending || as.i < as.n) {
             if (as.i >= as.n) {
                 as.i = 0;
                 as.n = as.handle->wait(as.completions, -1);
@@ -620,6 +672,10 @@ namespace bee::lua_async {
         lua_setiuservalue(L, idx, pending_buffers);
         lua_pushnil(L);
         lua_setiuservalue(L, idx, 2);
+#if defined(_WIN32)
+        lua_pushnil(L);
+        lua_setiuservalue(L, idx, socket_owners);
+#endif
     }
 
     static int async_mt_close(lua_State* L) {
@@ -701,8 +757,13 @@ namespace bee::lua_async {
             lua_pushboolean(L, 0);
             return 1;
         }
-        const auto fd = buffer_fd(L, 1);
+        lua_getiuservalue(L, 1, buffer_slot::socket);
+        const auto fd = lua_socket::checkfd(L, -1);
         if (fd == net::retired_fd) return lua::return_error(L, "socket is closed");
+#if defined(_WIN32)
+        if (!owns_socket(L, -3, -1)) return lua::return_socket_error(L, "submit", WSAEINVAL);
+#endif
+        lua_pop(L, 1);
         lua_pushvalue(L, 1);
         const int id = luaL_ref(L, -2);
         if (!submit(*as.handle, fd, buf, id)) {
@@ -836,6 +897,10 @@ namespace bee::lua_async {
         as.refs   = luaref_init(L);
         lua_newtable(L);
         lua_setiuservalue(L, -2, pending_buffers);
+#if defined(_WIN32)
+        lua_pushvalue(L, lua_upvalueindex(1));
+        lua_setiuservalue(L, -2, socket_owners);
+#endif
         lua_pushvalue(L, -1);
         lua_pushcclosure(L, async_completions, 1);
         lua_setiuservalue(L, -2, 1);
@@ -848,7 +913,17 @@ namespace bee::lua_async {
             { "event", event_create },
             { NULL, NULL },
         };
-        luaL_newlib(L, l);
+        luaL_newlibtable(L, l);
+#if defined(_WIN32)
+        lua_newtable(L);
+        lua_newtable(L);
+        lua_pushliteral(L, "kv");
+        lua_setfield(L, -2, "__mode");
+        lua_setmetatable(L, -2);
+        luaL_setfuncs(L, l, 1);
+#else
+        luaL_setfuncs(L, l, 0);
+#endif
 
 #define SETENUM(E, V)                                                    \
     lua_pushinteger(L, static_cast<lua_Integer>(std::to_underlying(V))); \
@@ -877,7 +952,11 @@ DEFINE_LUAOPEN(async)
 namespace bee::lua {
     template <>
     struct udata<lua_async::lua_async> {
+#if defined(_WIN32)
+        static inline int nupvalue   = lua_async::socket_owners;
+#else
         static inline int nupvalue   = lua_async::pending_buffers;
+#endif
         static inline auto metatable = bee::lua_async::metatable;
     };
     template <>

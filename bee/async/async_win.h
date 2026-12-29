@@ -59,7 +59,7 @@ namespace bee::async {
             // OVERLAPPED must be first so we can cast between the two.
             unsigned char overlapped[32];  // sizeof(OVERLAPPED) == 32 on x64 (static_assert below)
             uint64_t request_id;
-            uintptr_t accept_sock;  // used only for op_accept
+            uintptr_t accept_sock;  // accepted socket or connecting socket
             uintptr_t listen_sock;  // used only for op_accept (for SO_UPDATE_ACCEPT_CONTEXT)
             enum op_type : uint8_t {
                 op_read,
@@ -88,9 +88,9 @@ namespace bee::async {
         bool post_event(uintptr_t key) noexcept;
         uintptr_t m_next_key = 0;
         flatmap<uintptr_t, event_registration> m_events;
-        void* m_iocp;       // HANDLE
-        void* m_connectex;  // LPFN_CONNECTEX
-        void* m_acceptex;   // LPFN_ACCEPTEX
+        // These operations have no readbuf/writebuf to cancel them at shutdown.
+        flatmap<OVERLAPPED*, net::fd_t> m_pending_sockets;
+        HANDLE m_iocp;
         std::deque<io_completion> m_sync_completions;
     };
 
