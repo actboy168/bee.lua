@@ -353,7 +353,7 @@ namespace bee::subprocess {
         case console::eInherit:
             break;
         case console::eDetached:
-            flags_ |= DETACHED_PROCESS & CREATE_NEW_PROCESS_GROUP;
+            flags_ |= DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP;
             break;
         case console::eDisable:
             flags_ |= CREATE_NO_WINDOW;
