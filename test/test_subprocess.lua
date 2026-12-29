@@ -256,6 +256,34 @@ function test_subprocess:test_stdio_5()
     lt.assertEquals(process:detach(), true)
 end
 
+function test_subprocess:test_read()
+    local process <close> = shell:runlua([[
+        io.read "a"
+        io.write "a\0b\26"
+        io.stderr:write "err"
+    ]], { stdin = true, stdout = true, stderr = true })
+    local out = process.stdout
+    lt.assertError(subprocess.read, out, 0)
+    lt.assertError(subprocess.read, out, -1)
+    lt.assertError(subprocess.read, out, 0x80000000)
+    lt.assertEquals(subprocess.read(out), false)
+    process.stdin:close()
+    lt.assertEquals(process:wait(), 0)
+
+    -- An odd-sized read must leave the next byte in the pipe.
+    lt.assertEquals(subprocess.read(out, 3), "a\0b")
+    lt.assertEquals(subprocess.peek(out), 1)
+    lt.assertEquals(subprocess.read(out, 65536), "\26")
+    lt.assertEquals(table.pack(subprocess.read(out)), { n = 1 })
+    lt.assertEquals(subprocess.read(process.stderr), "err")
+
+    out:close()
+    local data, err, code = subprocess.read(out)
+    lt.assertIsNil(data)
+    lt.assertIsString(err)
+    lt.assertIsNumber(code)
+end
+
 function test_subprocess:test_peek()
     local process = shell:runlua([[io.write "ok"]], { stdout = true })
     lt.assertEquals(process:wait(), 0)

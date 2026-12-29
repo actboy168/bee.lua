@@ -5,6 +5,7 @@
 #include <bee/lua/path_view_ref.h>
 #include <bee/lua/udata.h>
 #include <bee/nonstd/filesystem.h>
+#include <bee/nonstd/unreachable.h>
 #include <bee/subprocess.h>
 #include <bee/subprocess/process_select.h>
 #include <errno.h>
@@ -460,6 +461,37 @@ namespace bee::lua_subprocess {
         return 1;
     }
 
+    static int read(lua_State* L) {
+        auto* p = lua::tofile(L, 1);
+        int len = lua::optinteger<int, LUAL_BUFFERSIZE>(L, 2);
+        luaL_argcheck(L, len > 0, 2, "invalid read size");
+        auto h = p->closef ? file_handle::from_file(p->f) : file_handle {};
+        if (!h) {
+            errno = EBADF;
+            return luaL_fileresult(L, 0, nullptr);
+        }
+        luaL_Buffer b;
+        char* buf = luaL_buffinitsize(L, &b, static_cast<size_t>(len));
+        int result;
+        switch (subprocess::pipe::read(h, result, buf, len)) {
+        case subprocess::pipe::read_status::success:
+            luaL_pushresultsize(&b, static_cast<size_t>(result));
+            return 1;
+        case subprocess::pipe::read_status::wait:
+            lua_pushboolean(L, 0);
+            return 1;
+        case subprocess::pipe::read_status::close:
+            lua_pushnil(L);
+            return 1;
+        case subprocess::pipe::read_status::failed:
+            lua_pushnil(L);
+            lua::push_sys_error(L, "subprocess::read", result);
+            lua_pushinteger(L, result);
+            return 3;
+        }
+        std::unreachable();
+    }
+
     static int lsetenv(lua_State* L) {
         auto name  = lua::checkstrview(L, 1);
         auto value = lua::checkstrview(L, 2);
@@ -541,6 +573,7 @@ return table.concat(t)
             { "spawn", spawn::spawn },
             { "select", select },
             { "peek", peek },
+            { "read", read },
             { "setenv", lsetenv },
             { "get_id", get_id },
             { "quotearg", NULL },

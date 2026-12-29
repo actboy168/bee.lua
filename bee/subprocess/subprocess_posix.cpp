@@ -10,6 +10,7 @@
 #include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <poll.h>
 #include <signal.h>
 #include <spawn.h>
 #include <sys/socket.h>
@@ -434,6 +435,28 @@ namespace bee::subprocess {
                 return -1;
             }
             return rc;
+        }
+
+        read_status read(file_handle h, int& result, char* buf, int len) noexcept {
+            // Unlike MSG_PEEK, poll also works on stdin redirected from a pipe.
+            pollfd fd { h.value(), POLLIN, 0 };
+            int ready = ::poll(&fd, 1, 0);
+            if (ready == 0) {
+                return read_status::wait;
+            }
+            if (ready > 0) {
+                // Drain any pending bytes before reporting EOF on POLLHUP.
+                auto n = ::read(fd.fd, buf, static_cast<size_t>(len));
+                if (n >= 0) {
+                    result = static_cast<int>(n);
+                    return n == 0 ? read_status::close : read_status::success;
+                }
+            }
+            result = errno;
+            if (result == EAGAIN || result == EWOULDBLOCK || result == EINTR) {
+                return read_status::wait;
+            }
+            return read_status::failed;
         }
     }
 }

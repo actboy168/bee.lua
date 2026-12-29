@@ -59,5 +59,14 @@ namespace bee::subprocess {
         };
         open_result open() noexcept;
         int peek(file_handle h) noexcept;
+
+        enum class read_status {
+            success,
+            wait,
+            close,
+            failed,
+        };
+        // result is the byte count on success or the system error code on failure.
+        read_status read(file_handle h, int& result, char* buf, int len) noexcept;
     }
 }

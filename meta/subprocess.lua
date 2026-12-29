@@ -86,6 +86,16 @@ end
 function subprocess.peek(file)
 end
 
+---读取管道中当前可用的二进制数据，不等待更多数据。
+---同一管道只应有一个读取者，不要与 file:read 或 file:lines 混用。
+---@param file file* 管道读取端，例如重定向的 io.stdin 或子进程的 stdout、stderr
+---@param len? integer 最大读取字节数，必须为正数，默认为缓冲区大小
+---@return string|false|nil # 成功返回数据，暂无数据返回 false，读到末尾或失败返回 nil
+---@return string? # 错误消息
+---@return integer? code # 系统错误码
+function subprocess.read(file, len)
+end
+
 ---设置环境变量
 ---@param name string 环境变量名
 ---@param value string 环境变量值

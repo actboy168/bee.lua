@@ -8,6 +8,7 @@
 #include <bee/win/wtf8.h>
 #include <signal.h>
 
+#include <algorithm>
 #include <deque>
 #include <memory>
 
@@ -575,6 +576,24 @@ namespace bee::subprocess {
                 return rlen;
             }
             return -1;
+        }
+
+        read_status read(file_handle h, int& result, char* buf, int len) noexcept {
+            const int available = peek(h);
+            if (available == 0) {
+                return read_status::wait;
+            }
+            // Even unbuffered fread can prefetch a byte that PeekNamedPipe cannot see.
+            DWORD n;
+            if (available > 0 && ::ReadFile(h.value(), buf, (std::min)(len, available), &n, nullptr)) {
+                result = static_cast<int>(n);
+                return n == 0 ? read_status::close : read_status::success;
+            }
+            result = static_cast<int>(::GetLastError());
+            if (result == ERROR_BROKEN_PIPE || result == ERROR_PIPE_NOT_CONNECTED) {
+                return read_status::close;
+            }
+            return read_status::failed;
         }
     }
 }
