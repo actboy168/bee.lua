@@ -24,6 +24,24 @@ local function nt(path)
     return (tostring(path):gsub("%$builddir", lm.builddir):gsub("/", "\\"))
 end
 
+-- luamake 在 MSVC 下可能用缓存的 PATH 启动 Ninja。配置时先定位 Git，预生成的
+-- Ninja 文件则保留命令名，避免写入生成机器上的绝对路径。
+local function windows_git()
+    if lm.prebuilt then return "git" end
+    local path = os.getenv("PATH") or ""
+    local system = os.getenv("ProgramW6432") or os.getenv("ProgramFiles")
+    local user = os.getenv("LOCALAPPDATA")
+    if system then path = path..";"..system.."/Git/cmd" end
+    if user then path = path..";"..user.."/Programs/Git/cmd" end
+    for dir in path:gmatch('[^;"]+') do
+        local exe = fs.path(dir) / "git.exe"
+        if exe:is_absolute() and fs.is_regular_file(exe) then
+            return nt(exe)
+        end
+    end
+    return "git"
+end
+
 -- 解析补丁涉及的文件：modified/deleted 都要先还原为原样（否则重复应用会失败，
 -- 且删掉文件前它得存在），其中 deleted 不作为输出；created 由 git apply 创建。
 local function patch_targets(patchfile)
@@ -138,8 +156,9 @@ function M.setup(srcdir, patches)
                 -- 存在的文件会失败并中断 && 链，故套一层 cmd 保证返回 0。
                 add("cmd", "/c", ('"del /q %s\\%s 2>nul || exit /b 0"'):format(dstnt, name))
             end
+            local git = windows_git()
             for _, patchfile in ipairs(patchfiles) do
-                add("git", "apply", "--directory="..dstdir, rel(patchfile))
+                add(git, "apply", "--directory="..dstdir, rel(patchfile))
             end
         else
             -- 其余平台（含 windows 上的 sh）：整条命令交给 sh
