@@ -1,5 +1,7 @@
-﻿#include <bee/lua/binding.h>
+﻿#include <bee/lua/array.h>
+#include <bee/lua/binding.h>
 #include <bee/lua/error.h>
+#include <bee/lua/luabuf.h>
 #include <bee/lua/module.h>
 #include <bee/lua/udata.h>
 #include <bee/net/endpoint.h>
@@ -7,61 +9,60 @@
 #include <bee/nonstd/unreachable.h>
 #include <bee/utility/hybrid_array.h>
 
+#include <optional>
+#include <utility>
+
 namespace bee::lua_socket {
+    template <typename Read>
+    static auto receive(lua_State* L, int len, int& err, Read read) {
+        int rc;
+        using status = decltype(read(rc, nullptr));
 #if LUA_VERSION_NUM >= 505
-    struct luabuf {
-        luabuf(lua_State* L, size_t len) {
-            allocf    = lua_getallocf(L, &ud);
-            buf       = (char*)allocf(ud, NULL, 0, (size_t)len + 1);
-            this->len = len;
-        }
-        ~luabuf() {
-            if (buf) {
-                allocf(ud, buf, (size_t)len + 1, 0);
+        if (len > LUAL_BUFFERSIZE) {
+            void* ud;
+            auto alloc = lua_getallocf(L, &ud);
+            char* data = nullptr;
+            {
+                lua::luabuf b(alloc, ud, static_cast<size_t>(len));
+                if (b.buf) {
+                    auto r = read(rc, b.buf);
+                    if (r != status::success) {
+                        if (r == status::failed) err = lua::last_net_error();
+                        return r;
+                    }
+                    data = b.release(rc);
+                }
             }
+            if (!data) luaL_error(L, "cannot allocate receive buffer");
+            // The owner has left scope. Lua consumes data even on failure.
+            lua_pushexternalstring(L, data, rc, alloc, ud);
+            return status::success;
         }
-        void pushresultsize(lua_State* L, int rc) {
-            buf[rc] = '\0';
-            lua_pushexternalstring(L, buf, rc, allocf, ud);
-            buf = nullptr;
-        }
-        void* ud;
-        lua_Alloc allocf;
-        char* buf;
-        size_t len;
-    };
-#else
-    struct luabuf {
-        luabuf(lua_State* L, size_t len) {
-            luaL_buffinit(L, &buffer);
-            buf = luaL_prepbuffsize(&buffer, (size_t)len);
-        }
-        void pushresultsize(lua_State* L, int rc) {
-            luaL_pushresultsize(&buffer, rc);
-        }
-        luaL_Buffer buffer;
-        char* buf;
-    };
 #endif
+        luaL_Buffer b;
+        char* data = luaL_buffinitsize(L, &b, static_cast<size_t>(len));
+        auto r = read(rc, data);
+        if (r == status::success) luaL_pushresultsize(&b, rc);
+        if (r == status::failed) err = lua::last_net_error();
+        return r;
+    }
 
     namespace endpoint {
+        static void push_ip(lua_State* L, const net::endpoint& ep) {
+            if (!lua::try_push_string(L, std::get<0>(ep.get_family() == net::family::inet ? ep.get_inet() : ep.get_inet6()))) {
+                lua_error(L);
+            }
+        }
+
         static int value(lua_State* L) {
             const auto& ep = lua::checkudata<net::endpoint>(L, 1);
             switch (ep.get_family()) {
-            case net::family::inet: {
-                auto [ip, port] = ep.get_inet();
-                lua_pushlstring(L, ip.data(), ip.size());
-                lua_pushinteger(L, port);
-                lua_pushliteral(L, "inet");
+            case net::family::inet:
+            case net::family::inet6:
+                push_ip(L, ep);
+                lua_pushinteger(L, ep.get_port());
+                lua_pushstring(L, ep.get_family() == net::family::inet ? "inet" : "inet6");
                 return 3;
-            }
-            case net::family::inet6: {
-                auto [ip, port] = ep.get_inet6();
-                lua_pushlstring(L, ip.data(), ip.size());
-                lua_pushinteger(L, port);
-                lua_pushliteral(L, "inet6");
-                return 3;
-            }
             case net::family::unix: {
                 auto [type, path] = ep.get_unix();
                 lua_pushlstring(L, path.data(), path.size());
@@ -78,16 +79,11 @@ namespace bee::lua_socket {
         static int mt_tostring(lua_State* L) {
             const auto& ep = lua::checkudata<net::endpoint>(L, 1);
             switch (ep.get_family()) {
-            case net::family::inet: {
-                auto [ip, port] = ep.get_inet();
-                lua_pushfstring(L, "%s:%d", ip.data(), port);
+            case net::family::inet:
+            case net::family::inet6:
+                push_ip(L, ep);
+                lua_pushfstring(L, "%s:%d", lua_tostring(L, -1), ep.get_port());
                 return 1;
-            }
-            case net::family::inet6: {
-                auto [ip, port] = ep.get_inet6();
-                lua_pushfstring(L, "%s:%d", ip.data(), port);
-                return 1;
-            }
             case net::family::unix: {
                 auto [type, path] = ep.get_unix();
                 lua_pushlstring(L, path.data(), path.size());
@@ -189,13 +185,12 @@ namespace bee::lua_socket {
             return 1;
         }
         static int accept(lua_State* L, net::fd_t fd) {
-            net::fd_t newfd;
+            auto& newfd = lua::newudata<net::fd_t>(L, net::retired_fd);
             switch (net::socket::accept(fd, newfd)) {
             case net::socket::status::wait:
                 lua_pushboolean(L, 0);
                 return 1;
             case net::socket::status::success:
-                lua::newudata<net::fd_t>(L, newfd);
                 return 1;
             case net::socket::status::failed:
                 return lua::return_socket_error(L, "accept");
@@ -205,10 +200,12 @@ namespace bee::lua_socket {
         }
         static int recv(lua_State* L, net::fd_t fd) {
             auto len = lua::optinteger<int, LUAL_BUFFERSIZE>(L, 2);
-            luabuf b(L, (size_t)len);
-            char* buf = b.buf;
-            int rc;
-            switch (net::socket::recv(fd, rc, buf, len)) {
+            luaL_argcheck(L, len >= 0, 2, "negative buffer size");
+            int err = 0;
+            auto result = receive(L, len, err, [=](int& rc, char* data) {
+                return net::socket::recv(fd, rc, data, len);
+            });
+            switch (result) {
             case net::socket::recv_status::close:
                 lua_pushnil(L);
                 return 1;
@@ -216,10 +213,9 @@ namespace bee::lua_socket {
                 lua_pushboolean(L, 0);
                 return 1;
             case net::socket::recv_status::success:
-                b.pushresultsize(L, rc);
                 return 1;
             case net::socket::recv_status::failed:
-                return lua::return_socket_error(L, "recv");
+                return lua::return_socket_error(L, "recv", err);
             default:
                 std::unreachable();
             }
@@ -246,13 +242,16 @@ namespace bee::lua_socket {
                 lua_pushinteger(L, 0);
                 return 1;
             }
-            hybrid_array<net::socket::iobuf, 16> bufs((size_t)n);
+            using iobuf = net::socket::iobuf;
+            hybrid_array<iobuf, 16, iobuf*> bufs(static_cast<size_t>(n), [L](size_t size) {
+                return lua::newarray<iobuf>(L, size).data();
+            });
             for (int i = 0; i < n; ++i) {
                 auto sv = lua::checkstrview(L, i + 2);
                 bufs[i].set(sv.data(), sv.size());
             }
             int rc;
-            switch (net::socket::sendv(fd, rc, span<const net::socket::iobuf>(bufs.data(), (size_t)n))) {
+            switch (net::socket::sendv(fd, rc, bufs)) {
             case net::socket::status::wait:
                 lua_pushboolean(L, 0);
                 return 1;
@@ -267,20 +266,21 @@ namespace bee::lua_socket {
         }
         static int recvfrom(lua_State* L, net::fd_t fd) {
             auto len = lua::optinteger<int, LUAL_BUFFERSIZE>(L, 2);
+            luaL_argcheck(L, len >= 0, 2, "negative buffer size");
             auto& ep = lua::newudata<net::endpoint>(L);
-            luabuf b(L, (size_t)len);
-            char* buf = b.buf;
-            int rc;
-            switch (net::socket::recvfrom(fd, rc, ep, buf, len)) {
+            int err = 0;
+            auto result = receive(L, len, err, [=, &ep](int& rc, char* data) {
+                return net::socket::recvfrom(fd, rc, ep, data, len);
+            });
+            switch (result) {
             case net::socket::status::success:
-                b.pushresultsize(L, rc);
                 lua_insert(L, -2);
                 return 2;
             case net::socket::status::wait:
                 lua_pushboolean(L, 0);
                 return 1;
             case net::socket::status::failed:
-                return lua::return_socket_error(L, "recvfrom");
+                return lua::return_socket_error(L, "recvfrom", err);
             default:
                 std::unreachable();
             }
@@ -497,11 +497,11 @@ namespace bee::lua_socket {
             NULL
         };
         auto protocol = (net::socket::protocol)luaL_checkoption(L, 1, NULL, opts);
-        auto fd       = net::socket::open(protocol);
+        auto& fd      = lua::newudata<net::fd_t>(L, net::retired_fd);
+        fd            = net::socket::open(protocol);
         if (fd == net::retired_fd) {
             return lua::return_socket_error(L, "socket");
         }
-        lua::newudata<net::fd_t>(L, fd);
         return 1;
     }
     static int l_endpoint(lua_State* L) {
@@ -565,12 +565,14 @@ namespace bee::lua_socket {
         }
     }
     static int l_pair(lua_State* L) {
+        auto& first  = lua::newudata<net::fd_t>(L, net::retired_fd);
+        auto& second = lua::newudata<net::fd_t>(L, net::retired_fd);
         net::fd_t sv[2];
         if (!net::socket::pair(sv)) {
             return lua::return_socket_error(L, "socketpair");
         }
-        lua::newudata<net::fd_t>(L, sv[0]);
-        lua::newudata<net::fd_t>(L, sv[1]);
+        first  = sv[0];
+        second = sv[1];
         return 2;
     }
     static int l_fd(lua_State* L) {
@@ -584,12 +586,19 @@ namespace bee::lua_socket {
         return 1;
     }
     static int l_gethostname(lua_State* L) {
-        auto hostname = net::socket::gethostname();
-        if (!hostname) {
-            return lua::return_socket_error(L, "gethostname");
+        std::optional<int> err;
+        {
+            auto hostname = net::socket::gethostname();
+            if (!hostname) {
+                err = lua::last_net_error();
+            } else if (lua::try_push_string(L, *hostname)) {
+                return 1;
+            }
         }
-        lua_pushlstring(L, hostname->data(), hostname->size());
-        return 1;
+        if (err) {
+            return lua::return_socket_error(L, "gethostname", *err);
+        }
+        return lua_error(L);
     }
     static int luaopen(lua_State* L) {
         if (!net::socket::initialize()) {

@@ -62,6 +62,43 @@ function test_subprocess:test_spawn()
     safe_exit(process)
 end
 
+function test_subprocess:test_spawn_argument_error()
+    local long = ("a"):rep(4096)
+    local marker = {}
+    local function fail()
+        error(marker)
+    end
+    lt.assertError(subprocess.spawn, { long, { long, false } })
+    lt.assertError(subprocess.spawn, { long, env = { [{}] = long } })
+    for _, args in ipairs {
+        { long, setmetatable({}, { __len = fail }) },
+        setmetatable({ long }, { __index = fail }),
+        setmetatable({ long, stdin = true, stdout = true }, {
+            __index = function (_, key)
+                if key == "stderr" then fail() end
+            end,
+        }),
+    } do
+        local ok, err = pcall(subprocess.spawn, args)
+        lt.assertEquals(ok, false)
+        lt.assertEquals(err == marker, true)
+    end
+    collectgarbage "collect"
+end
+
+function test_subprocess:test_select_argument_error()
+    lt.assertError(subprocess.select, setmetatable({}, { __len = function () return -1 end }), 0)
+    lt.assertError(subprocess.select, { false }, 0)
+    local marker = {}
+    local set = setmetatable({}, {
+        __len = function () return 1024 end,
+        __index = function () error(marker) end,
+    })
+    local ok, err = pcall(subprocess.select, set, 0)
+    lt.assertEquals(ok, false)
+    lt.assertEquals(err == marker, true)
+end
+
 function test_subprocess:test_wait()
     local process = shell:runlua " "
     safe_exit(process)
@@ -154,7 +191,7 @@ function test_subprocess:test_stdio_1()
     lt.assertIsUserdata(process.stderr)
     lt.assertEquals(process:is_running(), true)
     process.stdin:write "ok"
-    process.stdin:close()
+    lt.assertEquals(process.stdin:close(), true)
     lt.assertEquals(process:wait(), 0)
     lt.assertEquals(process.stdout:read(2), "ok")
     lt.assertEquals(process.stdout:read(2), nil)
@@ -298,7 +335,7 @@ function test_subprocess:test_peek()
     lt.assertEquals(process:wait(), 0)
     lt.assertIsUserdata(process.stdout)
     lt.assertEquals(subprocess.peek(process.stdout), 2)
-    process.stdout:close()
+    lt.assertEquals(process.stdout:close(), true)
     lt.assertError("attempt to use a closed file", process.stdout.read, process.stdout, 2)
     lt.assertEquals(subprocess.peek(process.stdout), nil)
     lt.assertEquals(process:detach(), true)

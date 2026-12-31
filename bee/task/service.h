@@ -138,6 +138,7 @@ namespace bee::task {
         // The slot outlives this VM. Withdraw its ID as soon as resume exits.
         std::atomic<unsigned> &live_id_;
         std::unique_ptr<lua_State, close_vm> vm_;
+        lua_State *reporter_ = nullptr;  // pinned below the service entry frame
         int nargs_ = 0;
         spsc_queue<message::ptr, kQueueCapacity> inbox_;
 

@@ -8,20 +8,18 @@
 #include <bee/utility/dynarray.h>
 
 namespace bee::lua_epoll {
+    static constexpr int ref_thread = 3;
+
     struct lua_epoll {
-        net::bpoll_handle fd;
+        net::bpoll_handle fd = net::invalid_bpoll_handle;
         int i = 0;
         int n = 0;
-        luaref ref;
+        luaref ref = nullptr;
         dynarray<net::bpoll_event_t> events;
-        lua_epoll(lua_State *L, net::bpoll_handle epfd, size_t max_events)
-            : fd(epfd)
-            , ref(luaref_init(L))
-            , events(max_events) {
-        }
+        explicit lua_epoll(size_t max_events)
+            : events(max_events) {}
         ~lua_epoll() {
-            close();
-            luaref_close(ref);
+            if (fd != net::invalid_bpoll_handle) close();
         }
         bool close() {
             if (!net::bpoll_close(fd)) {
@@ -129,6 +127,8 @@ namespace bee::lua_epoll {
             return lua::return_error(L, "bad file descriptor");
         }
         net::fd_t fd = ep_tofd(L, 2);
+        net::bpoll_event_t ev;
+        ev.events = static_cast<decltype(ev.events)>(luaL_checkinteger(L, 3));
         if (lua_isnoneornil(L, 4)) {
             lua_pushvalue(L, 2);
         } else {
@@ -138,8 +138,6 @@ namespace bee::lua_epoll {
         if (r == LUA_NOREF) {
             return lua::return_error(L, "Too many events.");
         }
-        net::bpoll_event_t ev;
-        ev.events   = static_cast<decltype(ev.events)>(luaL_checkinteger(L, 3));
         ev.data.u32 = r;
         if (!net::bpoll_ctl_add(ep.fd, fd, ev)) {
             luaref_unref(ep.ref, r);
@@ -215,11 +213,13 @@ namespace bee::lua_epoll {
         if (max_events <= 0) {
             return lua::return_error(L, "maxevents is less than or equal to zero.");
         }
-        net::bpoll_handle epfd = net::bpoll_create();
-        if (epfd == (net::bpoll_handle)-1) {
+        auto &ep = lua::newudata<lua_epoll>(L, (size_t)max_events);
+        ep.fd    = net::bpoll_create();
+        if (ep.fd == net::invalid_bpoll_handle) {
             return lua::return_net_error(L, "epoll_create");
         }
-        lua::newudata<lua_epoll>(L, L, epfd, (size_t)max_events);
+        ep.ref = luaref_init(L);
+        lua_setiuservalue(L, -2, ref_thread);
         lua_newtable(L);
         lua_setiuservalue(L, -2, 1);
         lua_pushvalue(L, -1);
@@ -261,7 +261,7 @@ DEFINE_LUAOPEN(epoll)
 namespace bee::lua {
     template <>
     struct udata<lua_epoll::lua_epoll> {
-        static inline int nupvalue   = 2;
+        static inline int nupvalue   = lua_epoll::ref_thread;
         static inline auto metatable = bee::lua_epoll::metatable;
     };
 }

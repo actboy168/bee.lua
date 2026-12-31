@@ -1,0 +1,18 @@
+file,line,caller,cleanup,kind,possible,path
+bee/async/async_epoll_linux.cpp,18,~async_epoll,"catch, terminate",indirect,indirect,~async_epoll(bee/async/async_epoll_linux.cpp:18) -> <indirect>
+bee/async/async_uring_linux.cpp,590,~async_uring,"catch, terminate",indirect,indirect,~async_uring(bee/async/async_uring_linux.cpp:590) -> <indirect>
+bee/async/async_win.cpp,236,submit_accept,~unique_ptr,indirect,indirect,submit_accept(bee/async/async_win.cpp:236) -> <indirect>
+bee/async/async_win.cpp,276,submit_connect,~unique_ptr,indirect,indirect,submit_connect(bee/async/async_win.cpp:276) -> <indirect>
+bee/crash/windows/handler_win.cpp,118,handle_exception,terminate,indirect,indirect,handle_exception(bee/crash/windows/handler_win.cpp:118) -> <indirect>
+bee/crash/windows/handler_win.cpp,138,handle_invalid_parameter,terminate,indirect,indirect,handle_invalid_parameter(bee/crash/windows/handler_win.cpp:138) -> <indirect>
+bee/crash/windows/handler_win.cpp,162,handle_pure_virtual_call,terminate,indirect,indirect,handle_pure_virtual_call(bee/crash/windows/handler_win.cpp:162) -> <indirect>
+bee/crash/windows/stacktrace_win.cpp,59,try_initialize,terminate,indirect,indirect,try_initialize(bee/crash/windows/stacktrace_win.cpp:59) -> <indirect>
+bee/crash/windows/unwind_win.cpp,46,unwind,terminate,indirect,indirect,unwind(bee/crash/windows/unwind_win.cpp:46) -> <indirect>
+bee/filewatch/filewatch_linux.cpp,126,arm,"catch, terminate",indirect,indirect,arm(bee/filewatch/filewatch_linux.cpp:126) -> <indirect>
+bee/filewatch/filewatch_linux.cpp,20,stop,"catch, terminate",indirect,indirect,stop(bee/filewatch/filewatch_linux.cpp:20) -> <indirect>
+bee/lua/luabuf.h,29,reset,"catch, terminate",indirect,indirect,reset(bee/lua/luabuf.h:29) -> <indirect>
+bee/lua/luabuf.h,29,reset,terminate,indirect,indirect,reset(bee/lua/luabuf.h:29) -> <indirect>
+bee/subprocess/subprocess_posix.cpp,294,exec,"catch, terminate",indirect,indirect,exec(bee/subprocess/subprocess_posix.cpp:294) -> <indirect>
+bee/task/scheduler_workers.cpp,74,worker_loop,"catch, terminate",conditional,conditional,worker_loop(bee/task/scheduler_workers.cpp:74) -> resume(binding/lua_task_service.cpp:473) -> lua_settop
+bee/task/scheduler_workers.cpp,74,worker_loop,terminate,conditional,conditional,worker_loop(bee/task/scheduler_workers.cpp:74) -> resume(binding/lua_task_service.cpp:473) -> lua_settop
+bee/thread/setname.cpp,51,thread_setname,terminate,indirect,indirect,thread_setname(bee/thread/setname.cpp:51) -> <indirect>

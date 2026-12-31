@@ -15,5 +15,5 @@ namespace bee::lua {
     int return_crt_error(lua_State* L, std::string_view msg);
     int return_sys_error(lua_State* L, std::string_view msg);
     int return_socket_error(lua_State* L, std::string_view msg, int err = last_net_error());
-    int return_net_error(lua_State* L, std::string_view msg);
+    int return_net_error(lua_State* L, std::string_view msg, int err = last_net_error());
 }

@@ -1,3 +1,4 @@
+#include <bee/lua/binding.h>
 #include <bee/lua/error.h>
 #include <bee/nonstd/format.h>
 
@@ -10,7 +11,7 @@
 
 namespace bee::lua {
 #if defined(_WIN32)
-    class sys_category : public std::error_category {
+    class windows_category : public std::error_category {
     public:
         struct errormsg : public std::wstring_view {
             using mybase = std::wstring_view;
@@ -55,6 +56,10 @@ namespace bee::lua {
             return std::error_condition(error_code, *this);
         }
     };
+    static const std::error_category& sys_category() {
+        static const windows_category category;
+        return category;
+    }
     static int last_sys_error() {
         return ::GetLastError();
     }
@@ -73,7 +78,9 @@ namespace bee::lua {
     }
 #endif
     static void push_error(lua_State* L, std::string_view msg, std::string_view name, const std::error_category& cat, int val) {
-        lua_pushfstring(L, "%s: (%s:%d)%s", msg.data(), name.data(), val, cat.message(val).c_str());
+        if (!try_push_string(L, std::format("{}: ({}:{}){}", msg, name, val, cat.message(val)))) {
+            lua_error(L);
+        }
     }
     void push_crt_error(lua_State* L, std::string_view msg, int err) {
         push_error(L, msg, "crt", std::generic_category(), err);
@@ -103,14 +110,13 @@ namespace bee::lua {
         return 2;
     }
     int return_socket_error(lua_State* L, std::string_view msg, int err) {
-        lua_pushnil(L);
-        push_error(L, msg, "net", sys_category(), err);
+        return_net_error(L, msg, err);
         lua_pushinteger(L, err);
         return 3;
     }
-    int return_net_error(lua_State* L, std::string_view msg) {
+    int return_net_error(lua_State* L, std::string_view msg, int err) {
         lua_pushnil(L);
-        push_net_error(L, msg);
+        push_error(L, msg, "net", sys_category(), err);
         return 2;
     }
 }

@@ -4,7 +4,10 @@
 
 #include <cstdint>
 #include <lua.hpp>
+#include <new>
+#include <optional>
 #include <type_traits>
+#include <utility>
 
 namespace bee::lua {
     union lua_maxalign_t {
@@ -52,15 +55,30 @@ namespace bee::lua {
     template <typename T>
     struct udata_has_nupvalue<T, std::void_t<decltype(udata<T>::nupvalue)>> : std::true_type {};
 
+    // Publish only fully initialized metatables. A failed first allocation must
+    // not leave a registry entry without its finalizer for the next attempt.
+    template <typename Init>
+    void getmetatable(lua_State* L, const char* name, Init init) {
+        if (luaL_getmetatable(L, name) != LUA_TNIL) {
+            return;
+        }
+        lua_pop(L, 1);
+        lua_createtable(L, 0, 3);
+        lua_pushstring(L, name);
+        lua_setfield(L, -2, "__name");
+        init(L);
+        lua_pushvalue(L, -1);
+        lua_setfield(L, LUA_REGISTRYINDEX, name);
+    }
     template <typename T>
     void getmetatable(lua_State* L) {
-        if (luaL_newmetatable(L, reflection::name_v<T>.data())) {
+        getmetatable(L, reflection::name_v<T>.data(), [](lua_State* L) {
             if constexpr (!std::is_trivially_destructible_v<T>) {
                 lua_pushcfunction(L, udata_destroy<T>);
                 lua_setfield(L, -2, "__gc");
             }
             udata<T>::metatable(L);
-        }
+        });
     }
 
     template <typename T, typename... Args>
@@ -70,9 +88,35 @@ namespace bee::lua {
             nupvalue = udata<T>::nupvalue;
         }
         T* o = udata_new<T>(L, nupvalue);
-        new (o) T(std::forward<Args>(args)...);
         getmetatable<T>(L);
+        // No allocating Lua call between construction and installing __gc.
+        new (o) T(std::forward<Args>(args)...);
         lua_setmetatable(L, -2);
         return *o;
+    }
+
+    // For scratch objects that must survive calls into Lua. The slot must
+    // stay on the stack until the C function returns. __close releases the
+    // value promptly, __gc also covers an abandoned coroutine.
+    template <typename T>
+    struct scoped_value {
+        std::optional<T> value;
+    };
+    template <typename T>
+    struct udata<scoped_value<T>> {
+        static int close(lua_State* L) {
+            toudata<scoped_value<T>>(L, 1).value.reset();
+            return 0;
+        }
+        static void metatable(lua_State* L) {
+            lua_pushcfunction(L, close);
+            lua_setfield(L, -2, "__close");
+        }
+    };
+    template <typename T, typename... Args>
+    T& scoped(lua_State* L, Args&&... args) {
+        auto& slot = newudata<scoped_value<T>>(L);
+        lua_toclose(L, -1);
+        return slot.value.emplace(std::forward<Args>(args)...);
     }
 }

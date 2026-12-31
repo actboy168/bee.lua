@@ -151,6 +151,7 @@ end
 run("defaults", 0, "defaults OK")
 run("explicit_exit", 0, "explicit exit OK")
 run("native", 0, "service warning OK", "native API OK")
+run("native_error", 1, "Service 1 error: table", "stack traceback:", "service.lua:1", "run returned")
 run("entry", 0, "app|empty\t0", "app|args\t3\tone\tfalse\tthree")
 run("loader_error", 1, "Root fatal: loader rejected reject")
 run("direct", 0, "all slots free")

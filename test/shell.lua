@@ -69,9 +69,10 @@ end)()
 function shell:runlua(script, option)
     option = option or {}
     local filename = option[1]
+    -- Flush redirected output explicitly before the child exits.
     option[1] = {
         luaexe,
-        "-e", initscript.."\n"..script.."\nos.exit(true)",
+        "-e", initscript.."\n"..script.."\nio.stdout:flush()\nio.stderr:flush()\nos.exit(true)",
         filename
     }
     local process, errmsg = subprocess.spawn(option)

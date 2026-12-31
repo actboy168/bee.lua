@@ -2,8 +2,18 @@
 
 #    include <Windows.h>
 #    include <bee/win/cwtf8.h>
+#    include <stdio.h>
 #    include <stdlib.h>
 #    include <string.h>
+
+/*
+** Windows UCRT can silently skip its own stdout/stderr flush during
+** process exit. Flush buffered stdio from an atexit handler instead;
+** user atexit handlers are always run before the UCRT cleanup step.
+*/
+static void flush_all_streams(void) {
+    fflush(NULL);
+}
 
 static char** utf8_create_args(int argc, wchar_t** wargv) {
     char** argv = (char**)malloc((argc + 1) * sizeof(char*));
@@ -51,6 +61,7 @@ static void enable_vtmode(HANDLE h) {
 }
 
 int wmain(int argc, wchar_t** wargv) {
+    atexit(flush_all_streams);
     enable_vtmode(GetStdHandle(STD_OUTPUT_HANDLE));
     enable_vtmode(GetStdHandle(STD_ERROR_HANDLE));
     char** argv = utf8_create_args(argc, wargv);

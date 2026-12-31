@@ -54,7 +54,7 @@ function fd:accept()
 end
 
 ---接收数据
----@param len? integer 最大接收长度，默认为缓冲区大小
+---@param len? integer 最大接收长度，须非负，默认为缓冲区大小
 ---@return string|boolean|nil # 成功返回数据，等待中返回false，连接关闭返回nil
 ---@return string? # 错误消息
 ---@return integer? code # 系统错误码
@@ -78,7 +78,7 @@ function fd:sendv(...)
 end
 
 ---从UDP套接字接收数据
----@param len? integer 最大接收长度，默认为缓冲区大小
+---@param len? integer 最大接收长度，须非负，默认为缓冲区大小
 ---@return string|boolean|nil data # 成功返回数据，等待中返回false，失败返回nil
 ---@return bee.endpoint|string? endpoint_or_error # 成功返回发送方端点，失败返回错误消息
 ---@return integer? code # 系统错误码

@@ -93,6 +93,8 @@ if case == "explicit_exit" then
 elseif case == "native" then
     config.service_source = string.dump(assert(loadfile("test/task/service/native.lua")))
     config.service_chunkname = "@test/task/service/native.lua"
+elseif case == "native_error" then
+    config.service_source = "for i=1,3 do collectgarbage(); coroutine.yield(true) end error({}, 0)"
 elseif case == "empty" then
     config.service_path = "missing/?.lua"
     config.initfunc = [[error("unexpected external root loader")]]

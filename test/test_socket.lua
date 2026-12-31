@@ -280,6 +280,39 @@ if require("bee.platform").os == "windows" then
     end
 end
 
+function test_socket:test_sendv_argument_error()
+    local server, client = assert(socket.pair())
+    local parts = {}
+    for i = 1, 17 do
+        parts[i] = string.char(64 + i)
+    end
+    for _, n in ipairs { 16, 17 } do
+        local last = parts[n]
+        parts[n] = false
+        lt.assertError(server.sendv, server, table.unpack(parts, 1, n))
+        lt.assertEquals(client:recv(1), false)
+        parts[n] = last
+        simple_select(server, "w")
+        lt.assertEquals(server:sendv(table.unpack(parts, 1, n)), n)
+        lt.assertEquals(syncRecv(client, n), table.concat(parts, "", 1, n))
+    end
+    client:close()
+    server:close()
+end
+
+function test_socket:test_recv_buffer()
+    local server, client = assert(socket.pair())
+    lt.assertError(client.recv, client, -1)
+    lt.assertError(client.recvfrom, client, -1)
+    lt.assertEquals(client:recv(65536), false)
+    syncEcho(server, client, ("a\0"):rep(2048))
+    assert(syncSend(server, "x"))
+    simple_select(client, "r")
+    lt.assertEquals(client:recv(65536), "x")
+    client:close()
+    server:close()
+end
+
 function test_socket:test_sendv()
     local server, client = assert(socket.pair())
     -- 多个分片拼合后等于预期数据

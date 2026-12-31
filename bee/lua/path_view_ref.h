@@ -14,46 +14,41 @@ namespace bee {
     class path_view_ref {
     public:
         path_view_ref() noexcept = default;
-        path_view_ref(lua_State* L, int idx) {
-            if (lua_type(L, idx) == LUA_TSTRING) {
-                auto str = lua::checkstrview(L, idx);
-#if defined(_WIN32)
-                if (auto e = check_path(str, str_); e != path_error::none) {
-                    error_ = e;
-                }
-#else
-                if (auto e = check_path(str); e != path_error::none) {
-                    error_ = e;
-                    return;
-                }
-                view_ = str;
-#endif
-            } else {
-#if defined(_WIN32)
-                str_ = lua::checkudata<fs::path>(L, idx).native();
-#else
-                view_ = lua::checkudata<fs::path>(L, idx).native();
-#endif
-            }
-        }
+        path_view_ref(lua_State* L, int idx)
+            : path_view_ref(get(L, idx)) {}
+
         operator path_view() const noexcept {
             assert(error_ == path_error::none);
-#if defined(_WIN32)
             return str_;
-#else
-            return view_;
-#endif
         }
+
         path_error error() const noexcept {
             return error_;
         }
 
     private:
+        // Validate Lua arguments before constructing the owning string.
+        static path_view_ref get(lua_State* L, int idx) {
+            if (lua_type(L, idx) == LUA_TSTRING) {
+                return path_view_ref(lua::checkstrview(L, idx));
+            }
+            return path_view_ref(lua::checkudata<fs::path>(L, idx));
+        }
+        explicit path_view_ref(const fs::path& path)
+            : str_(path.native()) {}
+        explicit path_view_ref(std::string_view str) {
 #if defined(_WIN32)
-        std::wstring str_;
+            error_ = check_path(str, str_);
 #else
-        path_view view_;
+            error_ = check_path(str);
+            if (error_ == path_error::none) {
+                str_.assign(str);
+            }
 #endif
+        }
+
+        // A field returned by __index may no longer be rooted after lua_pop.
+        std::basic_string<path_view::value_type> str_;
         path_error error_ = path_error::none;
     };
 }

@@ -35,6 +35,24 @@ function m.test_close()
     lt.assertEquals(epfd:event_add(fd, 0), nil)
 end
 
+function m.test_event_gc()
+    local weak = setmetatable({}, { __mode = "v" })
+    local fd <close> = SimpleServer("tcp", "127.0.0.1", 0)
+    do
+        local ep = assert(epoll.create(1))
+        local token = {}
+        weak[1], weak[2] = ep, token
+        lt.assertError(ep.event_add, ep, fd, false, token)
+        token = nil
+        collectgarbage "collect"
+        lt.assertIsNil(weak[2])
+        assert(ep:event_add(fd, 0, { ep }))
+    end
+    collectgarbage "collect"
+    collectgarbage "collect"
+    lt.assertIsNil(weak[1])
+end
+
 function m.test_event()
     local epfd = epoll.create(16)
     local fd <close> = SimpleServer("tcp", "127.0.0.1", 0)

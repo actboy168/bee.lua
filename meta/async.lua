@@ -68,9 +68,9 @@ end
 function asfd:associate_file(fd)
 end
 
----提交异步文件读操作
+---提交异步文件读操作，循环停止后返回 nil 和错误消息
 ---@param fd file* 文件对象
----@param len integer 读取长度
+---@param len integer 读取长度，须为正数
 ---@param offset? integer 文件偏移量，默认为0
 ---@param udata any 用户自定义数据，completion 时原样返回
 ---@return boolean? # 成功返回true，失败返回nil
@@ -78,7 +78,7 @@ end
 function asfd:submit_file_read(fd, len, offset, udata)
 end
 
----提交异步文件写操作
+---提交异步文件写操作，循环停止后返回 nil 和错误消息
 ---@param fd file* 文件对象
 ---@param data string 要写入的数据
 ---@param offset? integer 文件偏移量，默认为0

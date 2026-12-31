@@ -12,6 +12,18 @@
 #include <string_view>
 
 namespace bee::lua {
+    // The caller owns the bytes until pcall returns. On failure the error is
+    // on top. End the owner's lifetime before calling lua_error.
+    [[nodiscard]] inline bool try_push_string(lua_State* L, std::string_view text) {
+        lua_pushcfunction(L, [](lua_State* L) {
+            const auto& value = *static_cast<const std::string_view*>(lua_touserdata(L, 1));
+            lua_pushlstring(L, value.data(), value.size());
+            return 1;
+        });
+        lua_pushlightuserdata(L, &text);
+        return lua_pcall(L, 1, 1, 0) == LUA_OK;
+    }
+
     inline std::string_view checkstrview(lua_State* L, int idx) {
         size_t len      = 0;
         const char* buf = luaL_checklstring(L, idx, &len);

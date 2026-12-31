@@ -2,24 +2,19 @@ local lm = require "luamake"
 
 if lm.os == "windows" then
     lm:shared_library("lua"..lm.lua) {
-        deps = "bee_utf8_crt",
+        deps = { "source_lua", "bee_utf8_crt" },
         objdeps = "apply_lua_patch",
         includes = {
             lm.luadir,
             "3rd/lua-patch",
         },
         sources = {
-            lm.luadir / "onelua.c",
             lm.luadir / "linit.c",
         },
         defines = {
             "MAKE_LIB",
             "LUA_BUILD_AS_DLL",
         },
-        msvc = lm.fast_setjmp ~= "off" and {
-            defines = "BEE_FAST_SETJMP",
-            sources = ("3rd/lua-patch/fast_setjmp_%s.s"):format(lm.arch),
-        }
     }
     lm:executable "lua" {
         deps = {
@@ -34,6 +29,7 @@ if lm.os == "windows" then
         },
         sources = {
             "3rd/lua-patch/bee_lua.c",
+            "3rd/lua-patch/bee_newstate.c",
             "3rd/lua-patch/bee_assert.c",
             "3rd/lua-patch/bee_utf8_main.c",
         }
@@ -47,13 +43,13 @@ if lm.os == "windows" then
             "3rd/lua-patch",
         },
         sources = {
-            lm.luadir / "onelua.c",
+            lm.luacore,
             "3rd/lua-patch/bee_utf8_main.c",
         },
         defines = {
             "MAKE_LUAC",
         },
-        msvc = lm.fast_setjmp ~= "off" and {
+        msvc = lm.lua_unwind == "fast" and {
             defines = "BEE_FAST_SETJMP",
             sources = ("3rd/lua-patch/fast_setjmp_%s.s"):format(lm.arch),
         }
@@ -79,7 +75,8 @@ lm:executable "lua" {
         "3rd/lua-patch",
     },
     sources = {
-        lm.luadir / "lua.c",
+        "3rd/lua-patch/bee_lua.c",
+        "3rd/lua-patch/bee_newstate.c",
         lm.luadir / "linit.c",
     },
     visibility = "default",

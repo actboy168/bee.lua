@@ -334,6 +334,9 @@ namespace bee::task {
         lua_setfield(L, -2, "bee.task");
         lua_pop(L, 1);
 
+        // A failed lua_resume leaves L unable to run lua_pcall. Reserve a
+        // thread while initialization is still protected, even for an OOM.
+        lua_newthread(L);
         // The context keeps the Lua event alive while the scheduler borrows it.
         new (lua_newuserdatauv(L, sizeof(service_context), 1)) service_context(args);
         const int upvalue = lua_gettop(L);
@@ -372,7 +375,7 @@ namespace bee::task {
         lua_setfield(L, -2, "id");
         lua_pushinteger(L, sched.worker_count());
         lua_setfield(L, -2, "worker_count");
-        return 3;  // context, service.lua, native
+        return 4;  // reporter, context, service.lua, native
     }
 
     static int
@@ -418,10 +421,11 @@ namespace bee::task {
             vm_.reset();
             return false;
         }
-        // Pin the context below the entry frame, even if a custom service
+        // Pin both objects below the entry frame, even if a custom service
         // drops every native closure and runs a full GC before yielding.
-        assert(lua_isuserdata(L, 1) && lua_isfunction(L, 2));
-        nargs_ = lua_gettop(L) - 2;
+        reporter_ = lua_tothread(L, 1);
+        assert(reporter_ && lua_isuserdata(L, 2) && lua_isfunction(L, 3));
+        nargs_ = lua_gettop(L) - 3;
         return true;
     }
 
@@ -431,17 +435,26 @@ namespace bee::task {
         std::fflush(stderr);
     }
 
-    static void
-    report_error(lua_State *L, service_id id) {
-        if (!lua_checkstack(L, LUA_MINSTACK)) {
-            write_string_error(lua_tostring(L, -1));
-            lua_pop(L, 1);
-            return;
-        }
-        lua_pushfstring(L, "Service %d error: %s", id.value, lua_tostring(L, -1));
-        luaL_traceback(L, L, lua_tostring(L, -1), 0);
+    static int
+    traceback(lua_State *L) {
+        lua_State *failed = static_cast<lua_State *>(lua_touserdata(L, 1));
+        const char *msg   = lua_tostring(L, 2);
+        lua_pushfstring(L, "Service %d error: %s", static_cast<int>(lua_tointeger(L, 3)), msg ? msg : luaL_typename(L, 2));
+        luaL_traceback(L, failed, lua_tostring(L, -1), 0);
         write_string_error(lua_tostring(L, -1));
-        lua_pop(L, 3);
+        return 0;
+    }
+
+    static void
+    report_error(lua_State *L, lua_State *reporter, service_id id) {
+        lua_pushcfunction(reporter, traceback);
+        lua_pushlightuserdata(reporter, L);
+        lua_xmove(L, reporter, 1);  // original error object
+        lua_pushinteger(reporter, id.value);
+        if (lua_pcall(reporter, 3, 0, 0) == LUA_OK)
+            return;
+        std::fprintf(stderr, "Service %u error: traceback unavailable\n", id.value);
+        std::fflush(stderr);
     }
 
     void
@@ -467,11 +480,12 @@ namespace bee::task {
         const int r  = lua_resume(L, nullptr, std::exchange(nargs_, 0), &nresults);
         if (r == LUA_YIELD) {
             request.runnable = nresults == 1 && lua_toboolean(L, -1);
+            // Only pop the yielded values. Any <close> slots stay in the suspended frame.
             lua_pop(L, nresults);
             return;
         }
         if (r != LUA_OK)
-            report_error(L, id);
+            report_error(L, reporter_, id);
         status_ = service_status::exiting;
         live_id_.store(0, std::memory_order_release);
     }

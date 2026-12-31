@@ -61,24 +61,10 @@ jobs:
           }
           Write-Host "$($file.FullName): PE machine 0xAA64"
         }
-        $asmObjects = @(Get-ChildItem build -Recurse -Filter fast_setjmp_arm64.obj)
-        if ($asmObjects.Count -lt 1) {
-          throw "No fast_setjmp_arm64.obj artifacts found"
-        }
-        foreach ($asmObject in $asmObjects) {
-          $objectBytes = [IO.File]::ReadAllBytes($asmObject.FullName)
-          $objectMachine = [BitConverter]::ToUInt16($objectBytes, 0)
-          if ($objectMachine -ne $expectedMachine) {
-            throw "$($asmObject.FullName) has COFF machine 0x$($objectMachine.ToString('X4')); expected 0xAA64"
-          }
-          Write-Host "$($asmObject.FullName): COFF machine 0xAA64"
-        }
     - uses: actions/upload-artifact@v4
       with:
         name: bee-windows-arm64
-        path: |
-          build/bin
-          build/obj/source_lua/fast_setjmp_arm64.obj
+        path: build/bin
         if-no-files-found: error
   windows-clang:
     name: windows (clang)
@@ -133,7 +119,7 @@ jobs:
             --volume "${PWD}:/actboy168"
           install: |
             apt-get update -q -y
-            apt-get install -q -y gcc g++ ninja-build
+            apt-get install -q -y gcc g++ ninja-build git
             apt-get install -q -y binutils-dev libunwind-dev libssl-dev
           run: |
             pushd luamake
@@ -150,13 +136,13 @@ jobs:
         include:
           - os: freebsd
             version: '14.2'
-            install: pkg install -y ninja libinotify
+            install: pkg install -y ninja libinotify git
           - os: openbsd
             version: '7.6'
-            install: pkg_add ninja libinotify
+            install: pkg_add ninja libinotify git
           - os: netbsd
             version: '10.1'
-            install: pkgin -y install ninja-build libinotify
+            install: pkgin -y install ninja-build libinotify git
     name: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4

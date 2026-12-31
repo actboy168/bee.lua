@@ -6,7 +6,7 @@ local subprocess = {}
 
 ---进程对象
 ---@class bee.subprocess.process
----@field stdin file*? 标准输入文件句柄（如果请求了的话）
+---@field stdin file*? 标准输入文件句柄。创建管道时，写入后用 close() 发送 EOF，成功返回 true
 ---@field stdout file*? 标准输出文件句柄（如果请求了的话）
 ---@field stderr file*? 标准错误文件句柄（如果请求了的话）
 local process = {}

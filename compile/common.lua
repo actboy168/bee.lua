@@ -6,14 +6,27 @@ lm.compile_commands = "$builddir"
 
 lm.lua = lm.lua or "55"
 
+lm.lua_unwind = lm.lua_unwind or "throw"
+if lm.lua_unwind == "fast" then
+    if lm.compiler ~= "msvc" or lm.sanitize then error("-lua_unwind fast requires MSVC without ASan") end
+elseif lm.lua_unwind ~= "longjmp" and lm.lua_unwind ~= "throw" then
+    error("Expected -lua_unwind longjmp, fast or throw")
+end
+
 -- 补丁注册表：补丁文件约定为 3rd/lua-patch/<dir>/lua<ver>.patch；
 -- flag 是可选的命令行开关（luamake -<flag>），省略则始终启用。
 local lua_patches <const> = {
     { flag = "optchain", dir = "optchain" },
 }
+-- C++ selects Lua's own LUAI_THROW / LUAI_TRY in ldo.c. The VM can
+-- return directly for a plain coroutine.yield without crossing C frames.
+if lm.lua_unwind == "throw" then
+    lua_patches[#lua_patches+1] = { dir = "returnyield" }
+end
 
 -- 官方 Lua 源码整树复制 + 按序 git apply，实现见 compile/apply_patch.lua
 require("compile.apply_patch").setup("3rd/lua"..lm.lua, lua_patches)
+lm.luacore = lm.lua_unwind == "throw" and lm:path("3rd/lua-patch/onelua_cpp.cpp") or lm.luadir / "onelua.c"
 
 local function macos_version()
     local cxx = lm.cxx or "c++17"
@@ -33,7 +46,8 @@ lm:conf {
         defines = "_WIN32_WINNT=0x0602",
     },
     msvc = {
-        flags = "/utf-8",
+        -- Allow C++ exceptions to cross Lua's extern "C" declarations.
+        flags = { "/utf-8", lm.lua_unwind == "throw" and "/EHsc-" },
         ldflags = lm.mode == "debug" and lm.arch == "x86_64" and {
             "/STACK:"..0x160000
         },
@@ -93,9 +107,7 @@ lm:source_set "source_lua" {
         lm.luadir,
         "3rd/lua-patch",
     },
-    sources = {
-        lm.luadir / "onelua.c",
-    },
+    sources = lm.luacore,
     defines = "MAKE_LIB",
     visibility = "default",
     windows = {
@@ -119,7 +131,7 @@ lm:source_set "source_lua" {
     android = {
         defines = "LUA_USE_LINUX",
     },
-    msvc = lm.fast_setjmp ~= "off" and {
+    msvc = lm.lua_unwind == "fast" and {
         defines = "BEE_FAST_SETJMP",
         sources = ("3rd/lua-patch/fast_setjmp_%s.s"):format(lm.arch),
     }

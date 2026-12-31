@@ -117,11 +117,17 @@ namespace bee::lua_filesystem {
     }
 
     [[nodiscard]] static lua::cxx::status pusherror(lua_State* L, std::string_view op, std::error_code ec, const fs::path& path1) {
-        return pusherror(L, std::format("{}: \"{}\"", op, tostring(path1)), ec);
+        if (!lua::try_push_string(L, std::format("{}: \"{}\"", op, tostring(path1)))) {
+            lua_error(L);
+        }
+        return pusherror(L, lua_tostring(L, -1), ec);
     }
 
     [[nodiscard]] static lua::cxx::status pusherror(lua_State* L, std::string_view op, std::error_code ec, const fs::path& path1, const fs::path& path2) {
-        return pusherror(L, std::format("{}: \"{}\", \"{}\"", op, tostring(path1), tostring(path2)), ec);
+        if (!lua::try_push_string(L, std::format("{}: \"{}\", \"{}\"", op, tostring(path1), tostring(path2)))) {
+            lua_error(L);
+        }
+        return pusherror(L, lua_tostring(L, -1), ec);
     }
 
     static int try_result(lua_State* L, lua::cxx::status result) {
@@ -136,41 +142,54 @@ namespace bee::lua_filesystem {
         return result.n;
     }
 
+    static path_error assign_path(fs::path& path, std::string_view str) {
+#if defined(_WIN32)
+        std::wstring native;
+        auto e = check_path(str, native);
+        if (e == path_error::none) {
+            path.assign(std::move(native));
+        }
+#else
+        auto e = check_path(str);
+        if (e == path_error::none) {
+            path.assign(std::string { str });
+        }
+#endif
+        return e;
+    }
+
+    // Keep converted paths rooted in their argument slots. Later argument
+    // checks, metamethods and result allocations can all raise Lua errors.
     class path_ref {
     public:
         path_ref(lua_State* L, int idx) {
             if (lua_type(L, idx) == LUA_TSTRING) {
-                auto str = lua::checkstrview(L, idx);
-#if defined(_WIN32)
-                std::wstring wstr;
-                if (auto e = check_path(str, wstr); e != path_error::none) {
-                    luaL_argerror(L, idx, path_error_message(e));
-                }
-                val.assign(std::move(wstr));
-#else
-                if (auto e = check_path(str); e != path_error::none) {
-                    luaL_argerror(L, idx, path_error_message(e));
-                }
-                val.assign(std::string { str.data(), str.size() });
-#endif
-                ptr = &val;
+                ptr = &push(L, idx);
+                lua_replace(L, idx);
             } else {
                 ptr = &lua::checkudata<fs::path>(L, idx);
             }
         }
-        const fs::path* operator->() {
+        static fs::path& push(lua_State* L, int idx) {
+            auto str   = lua::checkstrview(L, idx);
+            auto& path = lua::newudata<fs::path>(L);
+            if (auto e = assign_path(path, str); e != path_error::none) {
+                luaL_argerror(L, idx, path_error_message(e));
+            }
+            return path;
+        }
+        const fs::path* operator->() const {
             return ptr;
         }
-        const fs::path& operator*() {
+        const fs::path& operator*() const {
             return *ptr;
         }
-        operator const fs::path&() {
+        operator const fs::path&() const {
             return *ptr;
         }
 
     private:
         const fs::path* ptr;
-        fs::path val;
     };
 
     namespace path {
@@ -178,19 +197,7 @@ namespace bee::lua_filesystem {
             if (lua_gettop(L) == 0) {
                 lua::newudata<fs::path>(L);
             } else if (lua_type(L, 1) == LUA_TSTRING) {
-                auto str = lua::checkstrview(L, 1);
-#if defined(_WIN32)
-                std::wstring wstr;
-                if (auto e = check_path(str, wstr); e != path_error::none) {
-                    luaL_argerror(L, 1, path_error_message(e));
-                }
-                lua::newudata<fs::path>(L, std::move(wstr));
-#else
-                if (auto e = check_path(str); e != path_error::none) {
-                    luaL_argerror(L, 1, path_error_message(e));
-                }
-                lua::newudata<fs::path>(L, std::string { str.data(), str.size() });
-#endif
+                path_ref::push(L, 1);
             } else {
                 lua::newudata<fs::path>(L, lua::checkudata<fs::path>(L, 1));
             }
@@ -199,26 +206,30 @@ namespace bee::lua_filesystem {
 
         static int filename(lua_State* L) {
             const auto& self = lua::checkudata<fs::path>(L, 1);
-            lua::newudata<fs::path>(L, self.filename());
+            auto& result = lua::newudata<fs::path>(L);
+            result       = self.filename();
             return 1;
         }
 
         static int parent_path(lua_State* L) {
             const auto& self = lua::checkudata<fs::path>(L, 1);
-            lua::newudata<fs::path>(L, self.parent_path());
+            auto& result = lua::newudata<fs::path>(L);
+            result       = self.parent_path();
             return 1;
         }
 
         static int stem(lua_State* L) {
             const auto& self = lua::checkudata<fs::path>(L, 1);
-            lua::newudata<fs::path>(L, self.stem());
+            auto& result = lua::newudata<fs::path>(L);
+            result       = self.stem();
             return 1;
         }
 
         static int extension(lua_State* L) {
             const auto& self = lua::checkudata<fs::path>(L, 1);
-            auto str         = tostring(self.extension());
-            lua_pushlstring(L, str.data(), str.size());
+            if (!lua::try_push_string(L, tostring(self.extension()))) {
+                return lua_error(L);
+            }
             return 1;
         }
 
@@ -259,21 +270,24 @@ namespace bee::lua_filesystem {
 
         static int lexically_normal(lua_State* L) {
             const auto& self = lua::checkudata<fs::path>(L, 1);
-            lua::newudata<fs::path>(L, self.lexically_normal());
+            auto& result = lua::newudata<fs::path>(L);
+            result       = self.lexically_normal();
             return 1;
         }
 
         static int mt_div(lua_State* L) {
             path_ref lft(L, 1);
             path_ref rht(L, 2);
-            lua::newudata<fs::path>(L, (*lft) / (*rht));
+            auto& result = lua::newudata<fs::path>(L);
+            result       = (*lft) / (*rht);
             return 1;
         }
 
         static int mt_concat(lua_State* L) {
             path_ref lft(L, 1);
             path_ref rht(L, 2);
-            lua::newudata<fs::path>(L, lft->native() + rht->native());
+            auto& result = lua::newudata<fs::path>(L);
+            result       = lft->native() + rht->native();
             return 1;
         }
 
@@ -286,8 +300,9 @@ namespace bee::lua_filesystem {
 
         static int mt_tostring(lua_State* L) {
             const auto& self = lua::checkudata<fs::path>(L, 1);
-            auto str         = tostring(self);
-            lua_pushlstring(L, str.data(), str.size());
+            if (!lua::try_push_string(L, tostring(self))) {
+                return lua_error(L);
+            }
             return 1;
         }
 
@@ -627,11 +642,11 @@ namespace bee::lua_filesystem {
     static lua::cxx::status current_path(lua_State* L) {
         std::error_code ec;
         if (lua_gettop(L) == 0) {
-            fs::path r = fs::current_path(ec);
+            auto& r = lua::newudata<fs::path>(L);
+            r       = fs::current_path(ec);
             if (ec) {
                 return pusherror(L, "current_path()", ec);
             }
-            lua::newudata<fs::path>(L, std::move(r));
             return 1;
         }
         path_ref p(L, 1);
@@ -674,22 +689,22 @@ namespace bee::lua_filesystem {
     static lua::cxx::status absolute(lua_State* L) {
         path_ref p(L, 1);
         std::error_code ec;
-        auto r = fs::absolute(p, ec);
+        auto& r = lua::newudata<fs::path>(L);
+        r       = fs::absolute(p, ec);
         if (ec) {
             return pusherror(L, "absolute", ec, p);
         }
-        lua::newudata<fs::path>(L, std::move(r));
         return 1;
     }
 
     static lua::cxx::status canonical(lua_State* L) {
         path_ref p(L, 1);
         std::error_code ec;
-        auto r = fs::canonical(p, ec);
+        auto& r = lua::newudata<fs::path>(L);
+        r       = fs::canonical(p, ec);
         if (ec) {
             return pusherror(L, "canonical", ec, p);
         }
-        lua::newudata<fs::path>(L, std::move(r));
         return 1;
     }
 
@@ -697,19 +712,19 @@ namespace bee::lua_filesystem {
         path_ref p(L, 1);
         std::error_code ec;
         if (lua_gettop(L) == 1) {
-            fs::path r = fs::relative(p, ec);
+            auto& r = lua::newudata<fs::path>(L);
+            r       = fs::relative(p, ec);
             if (ec) {
                 return pusherror(L, "relative", ec, p);
             }
-            lua::newudata<fs::path>(L, std::move(r));
             return 1;
         }
         path_ref base(L, 2);
-        auto r = fs::relative(p, base, ec);
+        auto& r = lua::newudata<fs::path>(L);
+        r       = fs::relative(p, base, ec);
         if (ec) {
             return pusherror(L, "relative", ec, p, base);
         }
-        lua::newudata<fs::path>(L, std::move(r));
         return 1;
     }
 
@@ -803,11 +818,11 @@ namespace bee::lua_filesystem {
 
     static lua::cxx::status temp_directory_path(lua_State* L) {
         std::error_code ec;
-        auto r = fs::temp_directory_path(ec);
+        auto& r = lua::newudata<fs::path>(L);
+        r       = fs::temp_directory_path(ec);
         if (ec) {
             return pusherror(L, "temp_directory_path", ec);
         }
-        lua::newudata<fs::path>(L, std::move(r));
         return 1;
     }
 
@@ -959,8 +974,8 @@ DEFINE_LUAOPEN_AS(filesystem, "bee.filesystem", bee::lua_filesystem::luaopen<fal
 DEFINE_LUAOPEN_AS(filesystem_try, "bee.filesystem.try", bee::lua_filesystem::luaopen<true>)
 
 namespace bee::lua {
-    fs::path& new_path(lua_State* L, fs::path&& path) {
-        return lua::newudata<fs::path>(L, std::forward<fs::path>(path));
+    fs::path& new_path(lua_State* L) {
+        return lua::newudata<fs::path>(L);
     }
 
     template <>

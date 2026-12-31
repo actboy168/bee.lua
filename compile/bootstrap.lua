@@ -64,6 +64,31 @@ lm:copy "copy_script" {
     deps = "bootstrap",
 }
 
+-- Native tests are explicit build targets. Only the C++ VM may unwind
+-- through the automatic objects in lua_unwind.cpp.
+lm:executable "lua_lifetime_test" {
+    deps = { "source_bee", "source_lua" },
+    objdeps = "apply_lua_patch",
+    includes = { ".", lm.luadir },
+    sources = { "bootstrap/bootstrap_init.cpp", "test/lua_lifetime.cpp" },
+    defines = "BEE_STATIC",
+    windows = { deps = "bee_utf8_crt" },
+    linux = { links = { "m", "dl" } },
+    macos = { links = { "m", "dl" } },
+}
+
+if lm.lua_unwind == "throw" then
+    lm:executable "lua_unwind_test" {
+        deps = "source_lua",
+        objdeps = "apply_lua_patch",
+        includes = lm.luadir,
+        sources = "test/lua_unwind.cpp",
+        windows = { deps = "bee_utf8_crt" },
+        linux = { links = { "m", "dl" } },
+        macos = { links = { "m", "dl" } },
+    }
+end
+
 if not lm.notest then
     local exe = lm.os == "windows" and ".exe" or ""
     local tests = {}
@@ -90,3 +115,9 @@ if not lm.notest then
         outputs = "$obj/test.stamp",
     }
 end
+
+lm:default {
+    "copy_script",
+    not lm.notest and "test",
+    lm.compiler == "msvc" and lm.sanitize and "sanitize-dll",
+}

@@ -10,9 +10,11 @@
 
 #include <atomic>
 #include <cerrno>
+#include <cstdlib>
+#include <list>
 #include <memory>
-#include <queue>
 #include <string>
+#include <utility>
 
 namespace bee::lua_thread {
     static const char* errmsg(lua_State* L, int idx) {
@@ -26,24 +28,33 @@ namespace bee::lua_thread {
 
     class errlog {
     public:
-        void push(lua_State* L, int idx) noexcept {
-            std::string data(errmsg(L, idx));
+        void push(const char* message) {
             const bee::lock_guard guard(mutex);
-            queue.push(data);
+            queue.emplace_back(message);
         }
-        int pop(lua_State* L) noexcept {
-            const bee::lock_guard guard(mutex);
-            if (queue.empty()) {
-                return 0;
+        int pop(lua_State* L) {
+            {
+                std::list<std::string> item;
+                {
+                    const bee::lock_guard guard(mutex);
+                    if (queue.empty()) {
+                        return 0;
+                    }
+                    item.splice(item.end(), queue, queue.begin());
+                }
+                // Lua can allocate or run a hook. Never hold the spin lock
+                // across that call. Restore the entry before propagating errors.
+                if (lua::try_push_string(L, item.front())) {
+                    return 1;
+                }
+                const bee::lock_guard guard(mutex);
+                queue.splice(queue.begin(), item);
             }
-            auto& data = queue.front();
-            lua_pushlstring(L, data.data(), data.size());
-            queue.pop();
-            return 1;
+            return lua_error(L);
         }
 
     private:
-        std::queue<std::string> queue;
+        std::list<std::string> queue;
         spinlock mutex;
     };
 
@@ -55,6 +66,9 @@ namespace bee::lua_thread {
         std::string source;
         int id;
         void* params;
+        ~thread_args() {
+            std::free(params);
+        }
     };
 
     static int gen_threadid() noexcept {
@@ -68,17 +82,15 @@ namespace bee::lua_thread {
     }
 
     static int thread_luamain(lua_State* L) {
-        thread_args* args = lua::tolightud<thread_args*>(L, 1);
+        auto& args = *lua::tolightud<std::unique_ptr<thread_args>*>(L, 1);
         lua_pushinteger(L, args->id);
         lua_rawsetp(L, LUA_REGISTRYINDEX, &THREADID);
         lua::init_state(L);
         if (luaL_loadbuffer(L, args->source.data(), args->source.size(), args->source.c_str()) != LUA_OK) {
-            free(args->params);
-            delete args;
             return lua_error(L);
         }
-        void* params = args->params;
-        delete args;
+        void* params = std::exchange(args->params, nullptr);
+        args.reset();
         int n = serialization::unpack_owned(L, params);
         lua_call(L, n, 0);
         return 0;
@@ -90,12 +102,24 @@ namespace bee::lua_thread {
     }
 
     static void thread_main(void* ud) noexcept {
+        std::unique_ptr<thread_args> args(static_cast<thread_args*>(ud));
         lua_State* L = bee_lua_newstate();
+        if (!L) {
+            g_errlog.push("Cannot allocate Lua state");
+            return;
+        }
         lua_pushcfunction(L, msghandler);
         lua_pushcfunction(L, thread_luamain);
-        lua_pushlightuserdata(L, ud);
+        lua_pushlightuserdata(L, &args);
         if (lua_pcall(L, 1, 0, 1) != LUA_OK) {
-            g_errlog.push(L, -1);
+            lua_pushcfunction(L, [](lua_State* L) {
+                g_errlog.push(errmsg(L, 1));
+                return 0;
+            });
+            lua_insert(L, -2);
+            if (lua_pcall(L, 1, 0, 0) != LUA_OK) {
+                g_errlog.push("Cannot format thread error");
+            }
         }
         lua_close(L);
     }
@@ -108,7 +132,6 @@ namespace bee::lua_thread {
         thread_handle handle = thread_create(thread_main, args);
         if (!handle) {
             const int err = errno;
-            free(params);
             delete args;
             lua::push_crt_error(L, "thread_create", err);
             return lua_error(L);

@@ -4,23 +4,27 @@
 #include <bee/lua/file.h>
 #include <bee/lua/module.h>
 #include <bee/lua/path_check.h>
+#include <bee/lua/udata.h>
 #include <bee/win/console.h>
 #include <bee/win/file_holders.h>
 #include <bee/win/unicode.h>
 #include <bee/win/wtf8.h>
 #include <fcntl.h>
 #include <io.h>
+#include <optional>
 
 namespace bee::lua_windows {
     static int lu2a(lua_State* L) {
-        auto r = win::u2a(lua::checkstrview(L, 1));
-        lua_pushlstring(L, r.data(), r.size());
+        if (!lua::try_push_string(L, win::u2a(lua::checkstrview(L, 1)))) {
+            return lua_error(L);
+        }
         return 1;
     }
 
     static int la2u(lua_State* L) {
-        auto r = win::a2u(lua::checkstrview(L, 1));
-        lua_pushlstring(L, r.data(), r.size());
+        if (!lua::try_push_string(L, win::a2u(lua::checkstrview(L, 1)))) {
+            return lua_error(L);
+        }
         return 1;
     }
 
@@ -51,20 +55,29 @@ namespace bee::lua_windows {
 
     static int write_console(lua_State* L) {
         luaL_Stream* p = lua::tofile(L, 1);
-        auto msg       = wtf8::u2w(lua::checkstrview(L, 2));
+        auto str       = lua::checkstrview(L, 2);
         if (!p || !p->closef || !p->f) {
             return lua::return_error(L, "bad file descriptor");
         }
-        if (!msg) {
+        std::optional<int> error;
+        {
+            auto msg = wtf8::u2w(str);
+            if (msg) {
+                HANDLE handle = (HANDLE)_get_osfhandle(_fileno(p->f));
+                size_t written;
+                if (win::write_console(handle, *msg, written)) {
+                    lua_pushinteger(L, static_cast<lua_Integer>(written));
+                    return 1;
+                }
+                error = static_cast<int>(GetLastError());
+            }
+        }
+        if (!error) {
             return lua::return_error(L, "invalid UTF-8 in msg");
         }
-        HANDLE handle = (HANDLE)_get_osfhandle(_fileno(p->f));
-        size_t written;
-        if (!win::write_console(handle, *msg, written)) {
-            return lua::return_sys_error(L, "write_console");
-        }
-        lua_pushinteger(L, static_cast<lua_Integer>(written));
-        return 1;
+        lua_pushnil(L);
+        lua::push_sys_error(L, "write_console", *error);
+        return 2;
     }
 
     static int is_ssd(lua_State* L) {
@@ -91,14 +104,23 @@ namespace bee::lua_windows {
 
     static int find_file_holders(lua_State* L) {
         auto pathstr = lua::checkstrview(L, 1);
-        std::wstring filepath;
-        if (auto e = check_path(pathstr, filepath); e != path_error::none) {
-            luaL_argerror(L, 1, path_error_message(e));
+        auto& holders = lua::scoped<std::set<uint32_t>>(L);
+        path_error error;
+        {
+            std::wstring filepath;
+            error = check_path(pathstr, filepath);
+            if (error == path_error::none) {
+                holders = bee::win::find_file_holders(filepath);
+            }
         }
-        auto holders = bee::win::find_file_holders(filepath);
+        if (error != path_error::none) {
+            return luaL_argerror(L, 1, path_error_message(error));
+        }
         lua_createtable(L, (int)holders.size(), 0);
         int index = 1;
-        for (auto pid : holders) {
+        while (!holders.empty()) {
+            // Destroy the node and the debug iterator before calling Lua.
+            const auto pid = holders.extract(holders.begin()).value();
             lua_pushinteger(L, pid);
             lua_rawseti(L, -2, index++);
         }
@@ -120,9 +142,10 @@ namespace bee::lua_windows {
         CloseHandle(hProcess);
         std::wstring_view full(path, size);
         auto pos = full.rfind(L'\\');
-        std::wstring name(pos != std::wstring_view::npos ? full.substr(pos + 1) : full);
-        auto u8   = wtf8::w2u(name);
-        lua_pushlstring(L, u8.data(), u8.size());
+        auto name = pos != std::wstring_view::npos ? full.substr(pos + 1) : full;
+        if (!lua::try_push_string(L, wtf8::w2u(name))) {
+            return lua_error(L);
+        }
         return 1;
     }
 

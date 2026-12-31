@@ -3,6 +3,6 @@
 #include <lua.hpp>
 
 namespace bee::lua {
-    int newfile(lua_State* L, FILE* f);
+    FILE*& newfile(lua_State* L);
     luaL_Stream* tofile(lua_State* L, int idx);
 }

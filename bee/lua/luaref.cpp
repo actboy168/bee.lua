@@ -6,15 +6,10 @@
 
 luaref luaref_init(lua_State* L) {
     lua_State* refL = lua_newthread(L);
-    lua_rawsetp(L, LUA_REGISTRYINDEX, refL);
-    lua_newtable(refL);
+    // Allocate on the protected caller, not on the idle reference thread.
+    lua_newtable(L);
+    lua_xmove(L, refL, 1);
     return refL;
-}
-
-void luaref_close(luaref refL) {
-    lua_State* L = (lua_State*)refL;
-    lua_pushnil(L);
-    lua_rawsetp(L, LUA_REGISTRYINDEX, refL);
 }
 
 bool luaref_isvalid(luaref refL, int ref) {

@@ -1,0 +1,106 @@
+diff --git a/ldo.c b/ldo.c
+--- a/ldo.c
++++ b/ldo.c
+@@ -650,9 +650,7 @@
+ /*
+ ** precall for C functions
+ */
+-l_sinline int precallC (lua_State *L, StkId func, unsigned status,
+-                                            lua_CFunction f) {
+-  int n;  /* number of returns */
++l_sinline CallInfo *prepareCframe (lua_State *L, StkId func, unsigned status) {
+   CallInfo *ci;
+   checkstackp(L, LUA_MINSTACK, func);  /* ensure minimum stack size */
+   L->ci = ci = prepCallInfo(L, func, status | CIST_C,
+@@ -662,6 +660,25 @@
+     int narg = cast_int(L->top.p - func) - 1;
+     luaD_hook(L, LUA_HOOKCALL, -1, 1, narg);
+   }
++  return ci;
++}
++
++/* Preserve the CallInfo expected by lua_resume but do not jump past any
++   native frames. Used only by the VM entered from resume or unroll. */
++static void suspendbuiltin (lua_State *L, StkId func, int nresults) {
++  CallInfo *ci = prepareCframe(L, func, cast_uint(nresults + 1));
++  int n = cast_int(L->top.p - ci->func.p - 1);
++  luai_userstateyield(L, n);
++  ci->u.c.k = NULL;
++  ci->u2.nyield = n;
++  L->status = LUA_YIELD;
++  L->errorJmp->status = LUA_YIELD;
++}
++
++l_sinline int precallC (lua_State *L, StkId func, unsigned status,
++                                            lua_CFunction f) {
++  int n;  /* number of returns */
++  CallInfo *ci = prepareCframe(L, func, status);
+   lua_unlock(L);
+   n = (*f)(L);  /* do the actual call */
+   lua_lock(L);
+@@ -774,7 +791,7 @@
+   }
+   if ((ci = luaD_precall(L, func, nResults)) != NULL) {  /* Lua function? */
+     ci->callstatus |= CIST_FRESH;  /* mark that it is a "fresh" execute */
+-    luaV_execute(L, ci);  /* call it */
++    luaV_execute(L, ci, inc == 0);  /* only resume passes inc == 0 */
+   }
+   L->nCcalls -= inc;
+ }
+@@ -882,7 +899,8 @@
+       finishCcall(L, ci);  /* complete its execution */
+     else {  /* Lua function */
+       luaV_finishOp(L);  /* finish interrupted instruction */
+-      luaV_execute(L, ci);  /* execute down to higher C 'boundary' */
++      luaV_execute(L, ci, 1);
++      if (L->status == LUA_YIELD) return;
+     }
+   }
+ }
+@@ -939,7 +957,7 @@
+       lua_assert(ci->callstatus & CIST_HOOKYIELD);
+       ci->u.l.savedpc--;
+       L->top.p = firstArg;  /* discard arguments */
+-      luaV_execute(L, ci);  /* just continue running Lua code */
++      luaV_execute(L, ci, 0);  /* resuming a hook */
+     }
+     else {  /* 'common' yield */
+       if (ci->u.c.k != NULL) {  /* does it have a continuation function? */
+diff --git a/lvm.c b/lvm.c
+--- a/lvm.c
++++ b/lvm.c
+@@ -1198,4 +1198,4 @@
+-void luaV_execute (lua_State *L, CallInfo *ci) {
++void luaV_execute (lua_State *L, CallInfo *ci, int canreturnyield) {
+   LClosure *cl;
+   TValue *k;
+   StkId base;
+@@ -1726,6 +1726,16 @@
+           L->top.p = ra + b;  /* top signals number of arguments */
+         /* else previous instruction set top */
+         savepc(ci);  /* in case of errors */
++#if !defined(MAKE_LUAC)
++        /* Only the standard light C function, with no active hook, can
++           suspend by returning directly to resume/unroll. Other calls use
++           the ordinary exception path, including any nested C++ calls. */
++        if (canreturnyield && ttislcf(s2v(ra)) &&
++            fvalue(s2v(ra)) == luaB_yield && !L->hookmask && yieldable(L)) {
++          suspendbuiltin(L, ra, nresults);
++          return;
++        }
++#endif
+         if ((newci = luaD_precall(L, ra, nresults)) == NULL)
+           updatetrap(ci);  /* C call; nothing else to be done */
+         else {  /* Lua call: run function in this same C frame */
+diff --git a/lvm.h b/lvm.h
+--- a/lvm.h
++++ b/lvm.h
+@@ -125,7 +125,7 @@
+ LUAI_FUNC void luaV_finishset (lua_State *L, const TValue *t, TValue *key,
+                                              TValue *val, int aux);
+ LUAI_FUNC void luaV_finishOp (lua_State *L);
+-LUAI_FUNC void luaV_execute (lua_State *L, CallInfo *ci);
++LUAI_FUNC void luaV_execute (lua_State *L, CallInfo *ci, int canreturnyield);
+ LUAI_FUNC void luaV_concat (lua_State *L, int total);
+ LUAI_FUNC lua_Integer luaV_idiv (lua_State *L, lua_Integer x, lua_Integer y);
+ LUAI_FUNC lua_Integer luaV_mod (lua_State *L, lua_Integer x, lua_Integer y);

@@ -73,7 +73,14 @@ rejected("dead", from, id, request)
 -- A post returns immediately. The scheduler delivers it on the next yield.
 assert(select("#", native.post_message(1, session, request, "posted")) == 0)
 assert(native.recv_message() == nil)
-coroutine.yield(true)
+-- Popping a yielded copy must leave the original <close> slot open.
+local closed = 0
+do
+    local guard <close> = setmetatable({}, { __close = function () closed = closed + 1 end })
+    coroutine.yield(guard)
+    assert(closed == 0)
+end
+assert(closed == 1)
 do
     local posted <const> = table.pack(native.recv_message())
     assert(posted.n == 4 and posted[1] == 1 and posted[2] == session and posted[3] == request)

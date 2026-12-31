@@ -11,6 +11,9 @@ Lua runtime and toolset
 *
   + `> luamake` (all in one)
   + `> luamake -EXE lua` (with `bee.dll`)
+  + `> luamake -lua_unwind longjmp` (build the Lua core as C)
+
+The default [Lua unwind mode](3rd/lua-patch/returnyield/README.md) is `throw`. It uses C++ exceptions and requires Git to apply the `coroutine.yield` optimization.
 
 ## Lua patch
 
@@ -37,6 +40,8 @@ Lua runtime and toolset
 * [actboy168/ltest](https://github.com/actboy168/ltest) Test framework.
 
 ## Documentation
+
+After `luamake -notest`, run `luamake lua compile/lua_lifetime.lua` to [check Lua calls across C++ cleanup paths](compile/lua_lifetime/README.md).
 
 Lua API: see [`meta/`](meta) (LuaLS annotations, authoritative for signatures) and [`test/`](test) (behavior contract).
 Usage guide and conventions: see [`skills/SKILL.md`](skills/SKILL.md). AI coding agents should read it before working on `require "bee.*"` code in this repo.

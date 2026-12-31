@@ -143,12 +143,12 @@ namespace bee::lua_channel {
     }
 
     static int lcreate(lua_State* L) {
-        auto name      = lua::checkstrview(L, 1);
-        channel::box c = g_channel.create(name);
+        auto name = lua::checkstrview(L, 1);
+        auto& c   = lua::newudata<channel::box>(L);
+        c         = g_channel.create(name);
         if (!c) {
             return luaL_error(L, "Duplicate channel '%s'", name.data());
         }
-        lua::newudata<channel::box>(L, c);
         return 1;
     }
 
@@ -159,14 +159,14 @@ namespace bee::lua_channel {
     }
 
     static int lquery(lua_State* L) {
-        auto name      = lua::checkstrview(L, 1);
-        channel::box c = g_channel.query(name);
+        auto name = lua::checkstrview(L, 1);
+        auto& c   = lua::newudata<channel::box>(L);
+        c         = g_channel.query(name);
         if (!c) {
             luaL_pushfail(L);
             lua_pushfstring(L, "Can't query channel '%s'", name.data());
             return 2;
         }
-        lua::newudata<channel::box>(L, c);
         return 1;
     }
 

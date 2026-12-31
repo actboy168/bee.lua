@@ -341,6 +341,7 @@ namespace bee::subprocess {
     }
 
     spawn::~spawn() noexcept {
+        close_redirects(fds_);
     }
 
     void spawn::search_path() noexcept {
@@ -410,18 +411,6 @@ namespace bee::subprocess {
         }
     }
 
-    static void startupinfo_release(STARTUPINFOW& si) noexcept {
-        if (si.hStdInput != INVALID_HANDLE_VALUE) {
-            ::CloseHandle(si.hStdInput);
-        }
-        if (si.hStdOutput != INVALID_HANDLE_VALUE) {
-            ::CloseHandle(si.hStdOutput);
-        }
-        if (si.hStdError != INVALID_HANDLE_VALUE && si.hStdOutput != si.hStdError) {
-            ::CloseHandle(si.hStdError);
-        }
-    }
-
     bool spawn::exec(const args_t& args, path_view cwd) noexcept {
         if (args.size() == 0) {
             return false;
@@ -456,10 +445,9 @@ namespace bee::subprocess {
             si.wShowWindow = SW_HIDE;
         }
         if (!::CreateProcessW(application, command_line.data(), NULL, NULL, inherit_handle_, flags_ | NORMAL_PRIORITY_CLASS, env_, cwd.empty() ? nullptr : cwd.data(), &si, (LPPROCESS_INFORMATION)&pi_)) {
-            startupinfo_release(si);
             return false;
         }
-        startupinfo_release(si);
+        close_redirects(fds_);
         if (!detached_) {
             join_job(pi_.native_handle());
         }

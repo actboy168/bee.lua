@@ -188,6 +188,10 @@ namespace bee::subprocess {
         fds_[2] = -1;
     }
 
+    spawn::~spawn() noexcept {
+        close_redirects(fds_);
+    }
+
     void spawn::suspended() noexcept {
 #if defined(POSIX_SPAWN_START_SUSPENDED)
         // apple extension
@@ -240,7 +244,7 @@ namespace bee::subprocess {
             //     setsid();
             // }
             for (int i = 0; i < 3; ++i) {
-                if (fds_[i] > 0) {
+                if (fds_[i] >= 0) {
                     if (dup2(fds_[i], i) == -1) {
                         _exit(127);
                     }
@@ -261,11 +265,7 @@ namespace bee::subprocess {
             _exit(127);
         }
         pid_ = pid;
-        for (int i = 0; i < 3; ++i) {
-            if (fds_[i] > 0) {
-                close(fds_[i]);
-            }
-        }
+        close_redirects(fds_);
         return true;
     }
 
@@ -300,7 +300,7 @@ namespace bee::subprocess {
         }
         pid_t pid;
         for (int i = 0; i < 3; ++i) {
-            if (fds_[i] > 0) {
+            if (fds_[i] >= 0) {
                 if (int err = posix_spawn_file_actions_adddup2(&actions, fds_[i], i)) {
                     posix_spawn_file_actions_destroy(&actions);
                     errno = err;
@@ -329,11 +329,7 @@ namespace bee::subprocess {
         posix_spawn_file_actions_destroy(&actions);
         posix_spawnattr_destroy(&attr);
         pid_ = pid;
-        for (int i = 0; i < 3; ++i) {
-            if (fds_[i] > 0) {
-                close(fds_[i]);
-            }
-        }
+        close_redirects(fds_);
         return true;
     }
 

@@ -49,6 +49,23 @@ namespace bee::subprocess {
         eError,
     };
 
+    // Redirects are owned as soon as they are installed. A later argument
+    // conversion or exec can fail. stderr may share the stdout handle.
+    inline void close_redirects(file_handle::value_type (&fds)[3]) noexcept {
+        for (int i = 0; i < 3; ++i) {
+            auto handle = file_handle::from_native(fds[i]);
+            if (!handle) {
+                continue;
+            }
+            for (int j = i; j < 3; ++j) {
+                if (fds[j] == handle.value()) {
+                    fds[j] = file_handle {}.value();
+                }
+            }
+            handle.close();
+        }
+    }
+
     namespace pipe {
         struct open_result {
             file_handle rd;

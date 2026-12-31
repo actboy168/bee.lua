@@ -1,3 +1,4 @@
+#include <bee/lua/array.h>
 #include <bee/lua/binding.h>
 #include <bee/lua/error.h>
 #include <bee/lua/file.h>
@@ -209,6 +210,7 @@ namespace bee::lua_subprocess {
         }
 
         static void cast_args_array(lua_State* L, int idx, subprocess::args_t& args) {
+            luaL_checkstack(L, 2, "too many nested process arguments");
             const lua_Integer n = luaL_len(L, idx);
             for (lua_Integer i = 1; i <= n; ++i) {
                 lua_geti(L, idx, i);
@@ -232,12 +234,6 @@ namespace bee::lua_subprocess {
             }
         }
 
-        static subprocess::args_t cast_args(lua_State* L) {
-            subprocess::args_t args;
-            cast_args_array(L, 1, args);
-            return args;
-        }
-
         static file_handle cast_stdio(lua_State* L, const char* name, const file_handle handle) {
             const bool input = strcmp(name, "stdin") == 0;
             switch (lua_getfield(L, 1, name)) {
@@ -255,26 +251,21 @@ namespace bee::lua_subprocess {
                     lua_pushnil(L);
                     return subprocess::create_nul_file(input);
                 }
-                auto pipe = subprocess::pipe::open();
-                if (!pipe) {
-                    break;
-                }
                 lua_pop(L, 1);
-                if (input) {
-                    FILE* f = pipe.wr.to_file(file_handle::mode::write);
-                    if (!f) {
-                        return {};
-                    }
-                    lua::newfile(L, f);
-                    return pipe.rd;
-                } else {
-                    FILE* f = pipe.rd.to_file(file_handle::mode::read);
-                    if (!f) {
-                        return {};
-                    }
-                    lua::newfile(L, f);
-                    return pipe.wr;
+                auto& file = lua::newfile(L);
+                auto pipe  = subprocess::pipe::open();
+                if (!pipe) {
+                    lua_pop(L, 1);
+                    return {};
                 }
+                file = input ? pipe.wr.to_file(file_handle::mode::write) : pipe.rd.to_file(file_handle::mode::read);
+                if (!file) {
+                    pipe.rd.close();
+                    pipe.wr.close();
+                    lua_pop(L, 1);
+                    return {};
+                }
+                return input ? pipe.rd : pipe.wr;
             }
             case LUA_TSTRING: {
                 if (strcmp(name, "stderr") == 0 && strcmp(lua_tostring(L, -1), "stdout") == 0 && handle) {
@@ -304,8 +295,7 @@ namespace bee::lua_subprocess {
             return f;
         }
 
-        static bool cast_env(lua_State* L, subprocess::spawn& self, std::string& err) {
-            subprocess::envbuilder builder;
+        static bool cast_env(lua_State* L, subprocess::spawn& self, subprocess::envbuilder& builder, std::string& err) {
             if (LUA_TTABLE == lua_getfield(L, 1, "env")) {
                 lua_pushnil(L);
                 while (lua_next(L, -2)) {
@@ -317,12 +307,13 @@ namespace bee::lua_subprocess {
                     lua_pop(L, 1);
                 }
             }
-            lua_pop(L, 1);
+            // On POSIX the builder borrows keys and values from this table.
             if (auto msg = builder.error_message(); msg) {
                 err = std::move(*msg);
                 return false;
             }
             self.env(builder.release());
+            lua_pop(L, 1);
             return true;
         }
 
@@ -378,25 +369,31 @@ namespace bee::lua_subprocess {
         static void cast_option(lua_State*, subprocess::spawn&) {}
 #endif
 
+        struct spawn_context {
+            subprocess::spawn spawn;
+            subprocess::args_t args;
+            subprocess::envbuilder env;
+            path_view_ref cwd;
+            std::string error;
+        };
+
         static int spawn(lua_State* L) {
             luaL_checktype(L, 1, LUA_TTABLE);
-            subprocess::spawn spawn;
-            subprocess::args_t args = cast_args(L);
-            if (auto msg = args.error_message(); msg) {
-                return lua::return_error(L, *msg);
+            auto& ctx   = lua::scoped<spawn_context>(L);
+            auto& spawn = ctx.spawn;
+            cast_args_array(L, 1, ctx.args);
+            if (auto msg = ctx.args.error_message()) {
+                ctx.error = std::move(*msg);
             }
-            if (args.size() == 0) {
+            if (!ctx.error.empty()) {
+                return lua::return_error(L, ctx.error);
+            }
+            if (ctx.args.size() == 0) {
                 return lua::return_error(L, "no process");
             }
 
-            path_view_ref cwd;
-            std::string cwd_err;
-            if (!cast_cwd(L, cwd, cwd_err)) {
-                return lua::return_error(L, cwd_err);
-            }
-            std::string env_err;
-            if (!cast_env(L, spawn, env_err)) {
-                return lua::return_error(L, env_err);
+            if (!cast_cwd(L, ctx.cwd, ctx.error) || !cast_env(L, spawn, ctx.env, ctx.error)) {
+                return lua::return_error(L, ctx.error);
             }
             cast_suspended(L, spawn);
             cast_option(L, spawn);
@@ -405,7 +402,7 @@ namespace bee::lua_subprocess {
             file_handle f_stdin  = cast_stdio(L, spawn, "stdin", subprocess::stdio::eInput);
             file_handle f_stdout = cast_stdio(L, spawn, "stdout", subprocess::stdio::eOutput);
             file_handle f_stderr = cast_stdio(L, spawn, "stderr", subprocess::stdio::eError, f_stdout);
-            if (!spawn.exec(args, cwd)) {
+            if (!spawn.exec(ctx.args, ctx.cwd)) {
                 return lua::return_sys_error(L, "subprocess::spawn");
             }
             process::constructor(L, spawn);
@@ -425,8 +422,10 @@ namespace bee::lua_subprocess {
     static int select(lua_State* L) {
         luaL_checktype(L, 1, LUA_TTABLE);
         auto timeout = lua::optinteger<int, -1>(L, 2);
-        size_t n     = static_cast<size_t>(luaL_len(L, 1));
-        dynarray<subprocess::process_handle> set(n);
+        const auto len = luaL_len(L, 1);
+        luaL_argcheck(L, len >= 0 && lua::checklimit<size_t>(len), 1, "invalid process count");
+        const size_t n = static_cast<size_t>(len);
+        auto set = lua::newarray<subprocess::process_handle>(L, n);
         for (size_t i = 0; i < n; ++i) {
             lua_geti(L, 1, i + 1);
             const auto& p = lua::checkudata<subprocess::process>(L, -1);

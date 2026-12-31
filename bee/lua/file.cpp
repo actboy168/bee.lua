@@ -1,4 +1,5 @@
 #include <bee/lua/file.h>
+#include <bee/lua/udata.h>
 #include <bee/utility/assume.h>
 #include <errno.h>
 #include <string.h>
@@ -163,7 +164,7 @@ namespace bee::lua {
         luaL_Stream* p = tolstream(L);
         int ok         = fclose(p->f);
         int en         = errno;
-        if (ok) {
+        if (ok == 0) {
             lua_pushboolean(L, 1);
             return 1;
         } else {
@@ -216,11 +217,11 @@ namespace bee::lua {
             lua_pushfstring(L, "file (%p)", p->f);
         return 1;
     }
-    int newfile(lua_State* L, FILE* f) {
+    FILE*& newfile(lua_State* L) {
         luaL_Stream* pf = (luaL_Stream*)lua_newuserdatauv(L, sizeof(luaL_Stream), 0);
         pf->closef      = &_fileclose;
-        pf->f           = f;
-        if (luaL_newmetatable(L, "bee::file")) {
+        pf->f           = nullptr;
+        getmetatable(L, "bee::file", [](lua_State* L) {
             const luaL_Reg meth[] = {
                 { "read", f_read },
                 { "write", f_write },
@@ -242,9 +243,9 @@ namespace bee::lua {
             lua_createtable(L, 0, sizeof(meth) / sizeof(meth[0]) - 1);
             luaL_setfuncs(L, meth, 0);
             lua_setfield(L, -2, "__index");
-        }
+        });
         lua_setmetatable(L, -2);
-        return 1;
+        return pf->f;
     }
 
     luaL_Stream* tofile(lua_State* L, int idx) {

@@ -46,7 +46,10 @@ namespace bee::lua {
 
     inline int preload_module(lua_State* L) {
         luaL_getsubtable(L, LUA_REGISTRYINDEX, "_PRELOAD");
-        for (const auto& m : usermodules()) {
+        // MSVC debug iterators need destructors, which lua_setfield can skip.
+        const auto& modules = usermodules();
+        for (size_t i = 0; i < modules.size(); ++i) {
+            const auto& m = modules[i];
             lua_pushcfunction(L, m.func);
             lua_setfield(L, -2, m.name);
         }

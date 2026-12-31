@@ -94,6 +94,7 @@ namespace bee::subprocess {
 
     public:
         spawn() noexcept;
+        ~spawn() noexcept;
         void suspended() noexcept;
         void detached() noexcept;
         void redirect(stdio type, file_handle f) noexcept;

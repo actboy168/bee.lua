@@ -2,10 +2,10 @@
 
 #include <bee/filewatch.h>
 #include <bee/lua/binding.h>
+#include <bee/lua/error.h>
 #include <bee/lua/module.h>
 #include <bee/lua/path_check.h>
 #include <bee/lua/udata.h>
-#include <bee/lua/error.h>
 #include <bee/nonstd/filesystem.h>
 #include <bee/nonstd/unreachable.h>
 
@@ -21,27 +21,25 @@ namespace bee::lua_filewatch {
         return thread;
     }
 
-    static filewatch::watch::string_type checkpath(lua_State* L) {
-        auto pathstr = lua::checkstrview(L, 2);
+    static const filewatch::watch::string_type& checkpath(lua_State* L) {
+        auto str   = lua::checkstrview(L, 2);
+        auto& path = lua::scoped<filewatch::watch::string_type>(L);
 #if defined(_WIN32)
-        std::wstring wpath;
-        if (auto e = check_path(pathstr, wpath); e != path_error::none) {
-            luaL_argerror(L, 2, path_error_message(e));
-        }
-        fs::path path { wpath };
+        auto error = check_path(str, path);
 #else
-        if (auto e = check_path(pathstr); e != path_error::none) {
-            luaL_argerror(L, 2, path_error_message(e));
-        }
-        fs::path path { std::string { pathstr.data(), pathstr.size() } };
+        auto error = check_path(str);
+        path.assign(str);
 #endif
+        if (error != path_error::none) {
+            luaL_argerror(L, 2, path_error_message(error));
+        }
         std::error_code ec;
-        fs::path abspath = fs::absolute(path, ec);
+        path = fs::absolute(path, ec).lexically_normal().generic_string<filewatch::watch::string_type::value_type>();
         if (ec) {
             lua::push_sys_error(L, "fs::absolute", ec.value());
             lua_error(L);
         }
-        return abspath.lexically_normal().generic_string<filewatch::watch::string_type::value_type>();
+        return path;
     }
 
     static int add(lua_State* L) {
@@ -79,9 +77,15 @@ namespace bee::lua_filewatch {
             lua_replace(thread, 1);
         }
         bool ok = self.set_filter([=](const char* path) {
+            lua_pushcfunction(thread, [](lua_State* L) {
+                lua_pushstring(L, static_cast<const char*>(lua_touserdata(L, 2)));
+                lua_replace(L, 2);
+                lua_call(L, 1, 1);
+                return 1;
+            });
             lua_pushvalue(thread, 1);
-            lua_pushstring(thread, path);
-            if (LUA_OK != lua_pcall(thread, 1, 1, 0)) {
+            lua_pushlightuserdata(thread, const_cast<char*>(path));
+            if (LUA_OK != lua_pcall(thread, 2, 1, 0)) {
                 lua_pop(thread, 1);
                 return true;
             }
@@ -93,8 +97,8 @@ namespace bee::lua_filewatch {
         return 1;
     }
 
-    static int push_change(lua_State* L, const filewatch::notify& notify) {
-        switch (notify.flags) {
+    static void push_flag(lua_State* L, filewatch::notify::flag flag) {
+        switch (flag) {
         case filewatch::notify::flag::rescan:
             lua_pushliteral(L, "rescan");
             break;
@@ -107,13 +111,21 @@ namespace bee::lua_filewatch {
         default:
             std::unreachable();
         }
-        lua_pushlstring(L, notify.path.data(), notify.path.size());
-        return 2;
     }
 
     static int select(lua_State* L) {
-        auto item = to(L, 1).select();
-        return item ? push_change(L, *item) : 0;
+        filewatch::notify::flag flag;
+        bool ok;
+        {
+            auto item = to(L, 1).select();
+            if (!item) return 0;
+            flag = item->flags;
+            ok   = lua::try_push_string(L, item->path);
+        }
+        if (!ok) return lua_error(L);
+        push_flag(L, flag);
+        lua_insert(L, -2);
+        return 2;
     }
 
     struct subscription final : lua_async::event_source {
@@ -132,7 +144,9 @@ namespace bee::lua_filewatch {
     static int next_change(lua_State* L) {
         auto& batch = lua::checkudata<filewatch::batch>(L, 1);
         if (batch.empty()) return 0;
-        push_change(L, batch.front());
+        const auto& item = batch.front();
+        push_flag(L, item.flags);
+        lua_pushlstring(L, item.path.data(), item.path.size());
         batch.pop();
         return 2;
     }
@@ -152,7 +166,8 @@ namespace bee::lua_filewatch {
 
     static int watch(lua_State* L) {
         const bool default_token = lua_isnone(L, 3);
-        const auto path          = checkpath(L);
+        lua_settop(L, 3);
+        const auto& path = checkpath(L);
         std::error_code ec;
         if (!fs::is_directory(path, ec)) {
             if (ec) {
@@ -162,12 +177,11 @@ namespace bee::lua_filewatch {
             }
             return lua::return_error(L, "watch path is not a directory");
         }
-        lua_settop(L, 3);
         auto& sub  = lua::newudata<subscription>(L);
-        auto* loop = sub.bind(L, 1, 4, default_token ? 4 : 3);
+        auto* loop = sub.bind(L, 1, -1, default_token ? -1 : 3);
         if (!loop) return lua::return_error(L, "async is stopped");
         if (!sub.watch.listen(*loop, sub.id(), path)) {
-            sub.close(L, 4);
+            sub.close(L, -1);
             return lua::return_error(L, "failed to watch path");
         }
         return 1;

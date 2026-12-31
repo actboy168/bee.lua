@@ -463,6 +463,30 @@ function m.test_file_read_write()
     fs.remove(filepath)
 end
 
+function m.test_file_read_stop()
+    local as <close> = assert(async.create(1))
+    local path = "test_async_stop.tmp"
+    assert(io.open(path, "wb")):write("data"):close()
+    local file <close> = assert(io.open(path, "rb"))
+    assert(as:associate_file(file))
+    local weak = setmetatable({}, { __mode = "v" })
+    do
+        local token = { as }
+        weak[1] = token
+        assert(as:submit_file_read(file, 65536, 0, token))
+    end
+    collectgarbage "collect"
+    assert(weak[1])
+    assert(as:stop())
+    collectgarbage "collect"
+    collectgarbage "collect"
+    lt.assertIsNil(weak[1])
+    lt.assertFailed("async is stopped", as:submit_file_read(file, 1, 0, false))
+    lt.assertFailed("async is stopped", as:submit_file_write(file, "x", 0, false))
+    file:close()
+    assert(os.remove(path))
+end
+
 --- 测试文件偏移量读写
 function m.test_file_read_write_offset()
     local as <close> = assert(async.create(64))
