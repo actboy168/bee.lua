@@ -120,7 +120,8 @@ lm:source_set "source_lua" {
         defines = "LUA_USE_LINUX",
     },
     netbsd = {
-        defines = "LUA_USE_LINUX",
+        -- Lua sets _XOPEN_SOURCE, so NetBSD needs _ISOC99_SOURCE for LLONG_MAX in C++.
+        defines = { "LUA_USE_LINUX", "_ISOC99_SOURCE" },
     },
     freebsd = {
         defines = "LUA_USE_LINUX",

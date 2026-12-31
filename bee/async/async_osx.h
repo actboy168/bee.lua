@@ -5,7 +5,6 @@
 #include <bee/net/fd.h>
 #include <bee/net/socket.h>
 #include <bee/sys/file_handle.h>
-#include <bee/utility/dynarray.h>
 #include <bee/utility/flatmap.h>
 #include <bee/utility/span.h>
 #include <dispatch/dispatch.h>
@@ -13,8 +12,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <deque>
-#include <optional>
-#include <unordered_map>
+#include <map>
 
 namespace bee::net {
     struct endpoint;
@@ -56,27 +54,16 @@ namespace bee::async {
         std::deque<io_completion> m_completions;  // only accessed on m_queue
         bool m_stopped;
 
-        // Per-fd persistent read/write sources (reused via suspend/resume)
-        struct fd_sources {
-            void cancel();
-            dispatch_source_t read_src  = nullptr;
-            dispatch_source_t write_src = nullptr;
-            // Current pending op for each direction (updated before resume)
-            struct read_op {
-                uint64_t request_id = 0;
-                bool     pending    = false;
-                dynarray<net::socket::iobuf> iov;
-            } r;
-            struct write_op {
-                uint64_t request_id = 0;
-                std::optional<async_op> pending;
-                dynarray<net::socket::iobuf> iov;
-            } w;
+        struct pending_op {
+            dispatch_source_t source;
+            io_completion result;
+            bool cancelling = false;
         };
-
-        std::unordered_map<net::fd_t, fd_sources*> m_fd_map;
-
-        fd_sources* get_or_create(net::fd_t fd);
+        // All accesses run on m_queue. Each source keeps its iterator until cancellation.
+        std::multimap<net::fd_t, pending_op> m_pending;
+        dispatch_group_t m_cancellations;
+        void cancel_pending(pending_op& op);
+        bool submit_fd(net::fd_t fd, uint64_t request_id, async_op op, bool (^perform)(io_completion&));
 
         // Enqueue a completion from the GCD queue thread.
         void enqueue_completion(const io_completion& c);
