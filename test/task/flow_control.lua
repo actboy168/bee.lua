@@ -91,7 +91,7 @@ for round = 1, 3 do
     for _ = 1, capacity / 2 do
         task.send(a, "put")
     end
-    busy(task.send, a, "put")
+    assert(busy(task.send, a, "put") == ("{service:%d} is busy"):format(a))
     busy(task.call, a, "count")
     assert(task.call(sender, "count") == 0)
     release:push(true)
@@ -137,7 +137,7 @@ dead(sender)
 -- leave a pending reply or prevent reuse after the previous batch failed.
 pending:call(a, "count")
 ok, err = pcall(pending.call, pending, sender, "count")
-assert(not ok and tostring(err):find("dead", 1, true))
+assert(not ok and err == ("{service:%d} is dead"):format(sender), tostring(err))
 pending:wait()
 
 -- While this coroutine is posting requests it never dispatches incoming

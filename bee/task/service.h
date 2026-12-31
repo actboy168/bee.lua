@@ -34,7 +34,6 @@ namespace bee::task {
     // The worker and scheduler take turns owning this request. Only one
     // operation can be in progress because it suspends the entire VM.
     enum class service_op { none,
-                            wait_receipt,
                             allocate,
                             allocate_foreground,
                             activate,

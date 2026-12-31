@@ -6,7 +6,7 @@ assert(package.loaded["bee.task"] == task and package.preload["bee.task"] == nil
 assert(task.run == nil and not pcall(require, "bee.task.bootstrap"))
 assert(type(task.exit) == "function" and os.exit == task.exit)
 for _, name in ipairs {
-    "self", "label", "start_service", "send_message", "post_message", "recv_message",
+    "self", "label", "allocate_service", "load_service", "send_message", "recv_message",
     "timer_add", "timer_sleep", "pack", "unpack", "unpack_payload", "discard_payload",
 } do
     assert(task[name] == nil, name)

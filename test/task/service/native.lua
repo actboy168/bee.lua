@@ -10,9 +10,21 @@ assert(package.loaded["bee.task"] == nil and package.preload["bee.task"] == nil)
 assert(debug.getregistry().LUA_NOENV)
 assert(not pcall(require, "bee.task"))
 
-local function rejected(reason, address, ...)
-    local ok <const>, err <const> = pcall(native.send_message, address, ...)
-    assert(not ok and err:find(("{service:%d} is %s"):format(address, reason), 1, true), err)
+local function send_message(...)
+    native.send_message(...)
+    assert(select("#", coroutine.yield(true)) == 0)
+end
+
+local function start_service(session, config)
+    native.allocate_service(session, config)
+    coroutine.yield(true)
+    return assert(native.load_service())
+end
+
+local function rejected(reason, address, session, ...)
+    native.send_message(address, session, ...)
+    local rejected_session <const>, receipt <const> = coroutine.yield(true)
+    assert(rejected_session == session and receipt == reason)
 end
 
 local function receive()
@@ -32,7 +44,7 @@ local config <const> = native.unpack_payload(msg)
 assert(native.recv_message() == nil)
 if native.id ~= 1 then
     assert(from == 1 and id == session and config.probe)
-    rejected("dead", 0, 1, response)
+    rejected(RECEIPT_DEAD, 0, 1, response)
     local async <const> = require "bee.async"
     local weak <const> = setmetatable({}, { __mode = "v" })
     assert(not pcall(native.set_event, {}))
@@ -50,28 +62,32 @@ if native.id ~= 1 then
     assert(asfd:wait(1000)() == async.OP_EVENT)
     assert(select("#", native.recv_message()) == 0)
     -- Keep the init request open while the parent tests the sender check.
-    native.send_message(from, id, request, "ready")
+    send_message(from, id, request, "ready")
     local peer <const>, reply <const>, reply_kind <const> = receive()
     assert(peer == from and reply == id and reply_kind == response)
-    assert(select("#", native.send_message(from, id, response, "ok")) == 0)
-    rejected("dead", from, id, response, "duplicate")
-    assert(select("#", native.send_message(from, 0, request, "done")) == 0)
+    assert(select("#", send_message(from, id, response, "ok")) == 0)
+    rejected(RECEIPT_DEAD, from, id, response, "duplicate")
+    assert(select("#", send_message(from, 0, request, "done")) == 0)
     return
 end
 
 assert(from == 0 and id == 1 and config.worker == native.worker_count)
+assert(not pcall(native.load_service))
 for _, invalid in ipairs { -1, 0x100000000 } do
-    assert(not pcall(native.post_message, 1, invalid, request))
+    assert(not pcall(native.send_message, 1, invalid, request))
     assert(not pcall(native.timer_add, invalid, 0))
-    assert(not pcall(native.start_service, invalid, {}))
+    assert(not pcall(native.allocate_service, invalid, {}))
 end
+-- Failed attempts to suspend in a C callback must leave the outbox empty.
+assert(not pcall(string.gsub, "x", "x", function() native.send_message(1, 0, request) end))
+assert(not pcall(string.gsub, "x", "x", function() native.allocate_service(session, {}) end))
 warn("@on")
 warn("service warning OK")
 -- Only the reply to the host's original request can complete startup.
-rejected("dead", from, id + 1, response)
-rejected("dead", from, id, request)
--- A post returns immediately. The scheduler delivers it on the next yield.
-assert(select("#", native.post_message(1, session, request, "posted")) == 0)
+rejected(RECEIPT_DEAD, from, id + 1, response)
+rejected(RECEIPT_DEAD, from, id, request)
+-- Sending returns immediately. The scheduler delivers the message on the next yield.
+assert(select("#", native.send_message(1, session, request, "posted")) == 0)
 assert(native.recv_message() == nil)
 -- Popping a yielded copy must leave the original <close> slot open.
 local closed = 0
@@ -86,14 +102,14 @@ do
     assert(posted.n == 4 and posted[1] == 1 and posted[2] == session and posted[3] == request)
     assert(native.unpack_payload(posted[4]) == "posted")
     -- An empty reply still completes the RPC, with only the three envelope fields.
-    native.post_message(posted[1], posted[2], response)
+    native.send_message(posted[1], posted[2], response)
     coroutine.yield(true)
     local reply <const> = table.pack(native.recv_message())
     assert(reply.n == 3 and reply[1] == 1 and reply[2] == session and reply[3] == response)
 end
 
 -- A request with no arguments still carries a handle, unlike an empty reply.
-native.send_message(1, 0, request)
+assert(select("#", send_message(1, 0, request)) == 0)
 local empty <const> = table.pack(native.recv_message())
 assert(empty.n == 4 and empty[4] and select("#", native.unpack_payload(empty[4])) == 0)
 
@@ -101,8 +117,8 @@ assert(empty.n == 4 and empty[4] and select("#", native.unpack_payload(empty[4])
 -- across serializer blocks, and trailing nil when consuming the handles.
 local data <const> = ("a\0b"):rep(256)
 local t <const> = { data }
-native.send_message(1, 0, request, t, data, t, nil)
-native.send_message(1, 0, request, data)
+send_message(1, 0, request, t, data, t, nil)
+send_message(1, 0, request, data)
 local held <const> = select(4, native.recv_message())
 -- The second request stays in the mailbox until the next worker turn.
 assert(select("#", native.recv_message()) == 0)
@@ -121,11 +137,11 @@ assert(not pcall(native.send_message, 1, 0, request + 256, "invalid type"))
 assert(native.recv_message() == nil)
 
 -- An idle service's timer precedes requests posted after wakeup.
-native.send_message(1, 0, request, "before")
+send_message(1, 0, request, "before")
 native.timer_add(session, 1)
 assert(select(4, receive()) == "before")
 coroutine.yield()
-native.send_message(1, 0, request, "after")
+send_message(1, 0, request, "after")
 local timer <const> = table.pack(native.recv_message())
 assert(timer.n == 3 and timer[1] == 0 and timer[2] == session and timer[3] == response)
 assert(select("#", native.recv_message()) == 0)
@@ -136,8 +152,8 @@ assert(select(4, receive()) == "after")
 native.timer_add(session, 1)
 native.timer_add(session - 1, 1)
 require("bee.thread").sleep(2)
-native.send_message(1, 0, request, "first")
-native.send_message(1, 0, request, "second")
+send_message(1, 0, request, "first")
+send_message(1, 0, request, "second")
 for i, text in ipairs { "first", "second" } do
     assert(select(4, receive()) == text)
     local sender <const>, id <const>, kind <const> = receive()
@@ -151,9 +167,9 @@ for _, delay in ipairs { 0, 1, 0 } do
         local ok, err = pcall(native.timer_add, session, duplicate)
         assert(not ok and err:find("busy", 1, true), err)
     end
-    rejected("dead", 1, session, request, "refused")
+    rejected(RECEIPT_DEAD, 1, session, request, "refused")
     -- Activation must roll back its service without consuming the timer's session.
-    local failed <const> = native.start_service(session, { probe = true })
+    local failed <const> = start_service(session, { probe = true })
     local rejected_session <const>, receipt <const> = coroutine.yield()
     assert(rejected_session == session and receipt == RECEIPT_DEAD)
     assert(failed ~= 0 and not native.service_exists(failed))
@@ -161,23 +177,23 @@ for _, delay in ipairs { 0, 1, 0 } do
     assert(id == session and kind == response)
 end
 
-local child <const> = native.start_service(session, { probe = true })
+local child <const> = start_service(session, { probe = true })
 assert(not native.service_exists(child))
 -- Successful activation alone must not wake the creator.
 coroutine.yield()
 local peer, reply, reply_kind, result = native.recv_message()
 assert(peer == child and reply == session and reply_kind == request and native.unpack_payload(result) == "ready")
 -- A matching session from the wrong service must leave the reservation intact.
-rejected("dead", native.id, session, response, "wrong sender")
-native.send_message(child, session, response)
+rejected(RECEIPT_DEAD, native.id, session, response, "wrong sender")
+send_message(child, session, response)
 peer, reply, reply_kind, result = receive()
 assert(peer == child and reply == session and reply_kind == response and result == "ok")
 peer, reply, reply_kind, result = receive()
 assert(peer == child and reply == 0 and reply_kind == request and result == "done")
 
--- Only a one-way send ignores a dead target.
-assert(select("#", native.send_message(0xffffffff, 0, request, "ignored")) == 0)
-rejected("dead", 0xffffffff, session, request, "refused")
+-- The Lua runtime decides whether to ignore a dead target.
+rejected(RECEIPT_DEAD, 0xffffffff, 0, request, "ignored")
+rejected(RECEIPT_DEAD, 0xffffffff, session, request, "refused")
 
 -- A full timer queue leaves every mailbox slot available. Each self send
 -- marks one timer ready just after that message, even across ring wrap.
@@ -186,11 +202,11 @@ for i = 1, 4096 do
 end
 assert(not pcall(native.timer_add, session, 60000))
 for i = 1, 4096 do
-    native.send_message(1, 0, request, i)
+    send_message(1, 0, request, i)
 end
-rejected("busy", 1, 0, request)
-rejected("busy", 1, session, request)
-native.post_message(1, session, request)
+rejected(RECEIPT_BUSY, 1, 0, request)
+rejected(RECEIPT_BUSY, 1, session, request)
+native.send_message(1, session, request)
 local rejected_session <const>, receipt <const> = coroutine.yield()
 assert(rejected_session == session and receipt == RECEIPT_BUSY)
 for i = 1, 4096 do
@@ -200,5 +216,5 @@ for i = 1, 4096 do
 end
 
 native.rawlog("native API OK\n")
-native.post_message(from, id, response)
+native.send_message(from, id, response)
 coroutine.yield()

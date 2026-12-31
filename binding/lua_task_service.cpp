@@ -29,8 +29,8 @@ namespace bee::task {
     }
 
     // The first three arguments are the envelope. Pack all remaining values.
-    static inline int
-    prepare_message(lua_State *L, service_op op) {
+    static int
+    send_message(lua_State *L) {
         const service_id to { lua::checkinteger<unsigned>(L, 1) };
         const auto session = lua::checkinteger<session_t>(L, 2);
         const auto kind    = luaL_checkinteger(L, 3);
@@ -46,13 +46,7 @@ namespace bee::task {
         if (!request.out)
             return luaL_error(L, "Can't send message");
         request.target = to;
-        request.op     = op;
         return 0;
-    }
-
-    static int
-    post_message(lua_State *L) {
-        return prepare_message(L, service_op::none);
     }
 
     int
@@ -106,34 +100,6 @@ namespace bee::task {
         if (!lua_isnoneornil(L, 1))
             message::deleter {}(lua::checklightud<message *>(L, 1));
         return 0;
-    }
-
-    static int
-    confirm_delivery(lua_State *L, int, lua_KContext) {
-        auto &request = context(L).self.request;
-        assert(request.op == service_op::wait_receipt);
-        assert((request.out == nullptr) == (request.result == receipt::accepted));
-        if (request.result == receipt::accepted) {
-            request = {};
-            return 0;
-        }
-
-        const auto id      = request.target;
-        const auto session = request.out->session;
-        const auto result  = request.result;
-        request            = {};
-        if (result == receipt::dead && session == 0)
-            return 0;
-        return luaL_error(L, "{service:%I} is %s", static_cast<lua_Integer>(id.value), result == receipt::busy ? "busy" : "dead");
-    }
-
-    static int
-    send_message(lua_State *L) {
-        prepare_message(L, service_op::wait_receipt);
-        // Drop the arguments before waiting.
-        lua_settop(L, 0);
-        lua_pushboolean(L, 1);
-        return lua_yieldk(L, 1, 0, confirm_delivery);
     }
 
     static int
@@ -238,17 +204,6 @@ namespace bee::task {
         return 1;
     }
 
-    static int
-    yield_operation(lua_State *L, service_op op, lua_KFunction next, lua_KContext arg = 0) {
-        if (!lua_isyieldable(L))
-            return luaL_error(L, "Operation cannot yield");
-        auto &request = context(L).self.request;
-        assert(request.op == service_op::none);
-        request.op = op;
-        lua_pushboolean(L, 1);
-        return lua_yieldk(L, 1, arg, next);
-    }
-
     static const char *
     get_error_message(lua_State *L) {
         switch (lua_type(L, -1)) {
@@ -285,21 +240,18 @@ namespace bee::task {
     }
 
     static int
-    rollback_service(lua_State *L, int, lua_KContext) {
-        return lua_error(L);
-    }
-
-    static int
-    load_service(lua_State *L, int, lua_KContext main_thread) {
+    load_service(lua_State *L) {
         const auto &ctx = context(L);
         const auto id   = ctx.self.request.target;
-        if (!id)
+        if (ctx.self.request.op != service_op::rollback)
             return luaL_error(L, "Cannot allocate service");
         auto &child       = *ctx.sched.services.find(id);
-        child.main_thread = main_thread != 0;
+        child.main_thread = ctx.self.id.value == kServiceIdRoot && ctx.sched.has_main_service() && lua_toboolean(L, 1);
         if (!child.init(ctx.sched, L)) {
-            lua_pushfstring(L, "New service fail : %s", get_error_message(L));
-            return yield_operation(L, service_op::rollback, rollback_service);
+            const char *msg = get_error_message(L);
+            lua_pushnil(L);
+            lua_pushfstring(L, "New service fail : %s", msg);
+            return 2;
         }
         // Commit activation when the creator suspends for the init reply.
         ctx.self.request.op = service_op::activate;
@@ -308,19 +260,17 @@ namespace bee::task {
     }
 
     static int
-    start_service(lua_State *L) {
+    allocate_service(lua_State *L) {
         const auto &ctx    = context(L);
         const auto session = lua::checkinteger<session_t>(L, 1);
         if (!session || !lua_isyieldable(L))
             return luaL_error(L, "Invalid service startup context");
         luaL_checktype(L, 2, LUA_TTABLE);
-        const bool root  = ctx.self.id.value == kServiceIdRoot;
-        const bool entry = root && lua_toboolean(L, 3);
-        const bool main  = root && ctx.sched.has_main_service() && lua_toboolean(L, 4);
-        const auto op    = entry ? service_op::allocate_foreground : service_op::allocate;
+        const bool entry = ctx.self.id.value == kServiceIdRoot && lua_toboolean(L, 3);
         lua_settop(L, 2);
         prepare_init(L, ctx.self.request, ctx.self.id, session);
-        return yield_operation(L, op, load_service, main);
+        ctx.self.request.op = entry ? service_op::allocate_foreground : service_op::allocate;
+        return 0;
     }
 
     static int
@@ -354,9 +304,9 @@ namespace bee::task {
             // Both operations consume the serialized payload.
             { "discard_payload", discard_payload },
             { "unpack_payload", unpack_payload },
-            { "start_service", start_service },
+            { "allocate_service", allocate_service },
+            { "load_service", load_service },
             { "send_message", send_message },
-            { "post_message", post_message },
             { "recv_message", recv_message },
             { "service_exists", service_exists },
             { "timer_add", timer_add },
@@ -467,9 +417,8 @@ namespace bee::task {
         }
         assert(status_ == service_status::active);
         lua_State *L = vm_.get();
-        // A refused RPC owns no reply slot. Resume the Lua dispatcher directly,
-        // even when the caller's inbox is full. Never put it back in the FIFO.
-        if (request.op == service_op::none && request.result != receipt::accepted) {
+        // Return a failed delivery directly, even when the sender's inbox is full.
+        if (request.result != receipt::accepted) {
             lua_pushinteger(L, request.out->session);
             lua_pushinteger(L, static_cast<lua_Integer>(request.result));
             request = {};

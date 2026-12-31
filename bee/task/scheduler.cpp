@@ -68,8 +68,8 @@ namespace bee::task {
             // The host has exactly one outstanding RPC, the root's initialization.
             startup_ = msg->type;
             msg.reset();
-        } else if (request.op == service_op::none && msg->type != message_type::request) {
-            // An automatic reply has no continuation. Its requester is gone.
+        } else if (!request.runnable && msg->type != message_type::request) {
+            // A failed reply alone must not wake an idle service.
             msg.reset();
         } else {
             // Leave rejected messages with their sender until the next resume.
@@ -84,17 +84,18 @@ namespace bee::task {
         auto &request = caller.request;
         switch (request.op) {
         case service_op::none:
-        case service_op::wait_receipt:
-            if (request.out && request.result == receipt::accepted)
+            if (request.out)
                 dispatch_message(caller);
-            return request.runnable || request.op == service_op::wait_receipt || request.result != receipt::accepted;
+            return request.runnable || request.result != receipt::accepted;
         case service_op::allocate:
         case service_op::allocate_foreground: {
             auto *child    = services.allocate(&caller, request.op == service_op::allocate_foreground);
             request.target = child ? child->id : service_id {};
+            // Only a successful load_service can commit the allocation.
+            request.op = child ? service_op::rollback : service_op::none;
             if (!child)
                 request.out.reset();
-            break;
+            return true;
         }
         case service_op::activate: {
             auto &child    = *services.find(request.target);

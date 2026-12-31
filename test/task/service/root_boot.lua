@@ -192,7 +192,7 @@ elseif case == "rollback" then
             local native <const> = ...
             local from, session, _, msg = native.recv_message()
             native.discard_payload(msg)
-            native.post_message(from, session, 3, "failed")
+            native.send_message(from, session, 3, "failed")
             coroutine.yield()
         ]],
     } == 1)

@@ -190,12 +190,11 @@ end
 
 local request_from <const> = {}
 local request_session <const> = {}
+-- A pending RPC carries its local session. Replies and sleep(0) just need a handoff.
 local outgoing = false
 
--- Submit at most one message per worker turn. A call waits for a reply.
--- An automatic response completes its handler before the service yields.
-local function post_message(...)
-	native.post_message(...)
+local function post_reply(...)
+	native.send_message(...)
 	outgoing = true
 end
 
@@ -210,7 +209,7 @@ local function send_response(...)
 	local session <const> = request_session[running_thread]
 	if session and session ~= SESSION_SEND_MESSAGE then
 		local from <const> = request_from[running_thread]
-		post_message(from, session, MESSAGE_RESPONSE, ...)
+		post_reply(from, session, MESSAGE_RESPONSE, ...)
 	end
 end
 
@@ -231,7 +230,7 @@ local function session_error(co, err)
 		task.log("Root fatal: " .. tostring(err))
 		log_quit()
 	end
-	post_message(from, session, MESSAGE_ERROR, err)
+	post_reply(from, session, MESSAGE_ERROR, err)
 end
 
 -- Coroutine scheduling
@@ -244,9 +243,8 @@ local function resume_thread(co, ...)
 	running_thread = co
 	local ok, result = coroutine_resume(co, ...)
 	while ok and result do
-		yield_service()
 		resumed = true
-		ok, result = coroutine_resume(co)
+		ok, result = coroutine_resume(co, yield_service(true))
 	end
 	running_thread = nil
 	if exiting then
@@ -257,7 +255,8 @@ local function resume_thread(co, ...)
 			task.log("cleanup failed", result)
 		end
 		-- Do not resume a local job or send a reply during shutdown.
-		return yield_service()
+		yield_service()
+		return
 	end
 	if ok then
 		return
@@ -444,7 +443,12 @@ local function next_session()
 	return session_id
 end
 
+local function delivery_error(address, receipt)
+	return string.format("{service:%d} is %s", address, receipt == RECEIPT_BUSY and "busy" or "dead")
+end
+
 local function wait_reply(address, session)
+	outgoing = session
 	session_waiters[session] = running_thread
 	local kind <const>, receipt <const>, msg <const> = yield_session()
 	if kind == MESSAGE_RESPONSE then
@@ -453,18 +457,27 @@ local function wait_reply(address, session)
 		rethrow_error(2, native.unpack_payload(msg))
 	else
 		-- A rejected request never acquired a reply slot.
-		error(string.format("{service:%d} is %s", address, receipt == RECEIPT_BUSY and "busy" or "dead"))
+		error(delivery_error(address, receipt))
 	end
 end
 
 function task.call(address, ...)
 	local session <const> = next_session()
-	post_message(address, session, MESSAGE_REQUEST, ...)
+	native.send_message(address, session, MESSAGE_REQUEST, ...)
 	return wait_reply(address, session)
+end
+
+local function wait_receipt(address)
+	local session <const>, receipt <const> = yield_session(true)
+	-- A one-way send ignores a dead target but still reports a full queue.
+	if receipt and (session ~= SESSION_SEND_MESSAGE or receipt == RECEIPT_BUSY) then
+		error(delivery_error(address, receipt), 0)
+	end
 end
 
 function task.send(address, ...)
 	native.send_message(address, SESSION_SEND_MESSAGE, MESSAGE_REQUEST, ...)
+	return wait_receipt(address)
 end
 
 function task.sleep(ti)
@@ -616,6 +629,7 @@ do
 		check_open(self)
 		local session <const> = next_session()
 		native.send_message(address, session, MESSAGE_REQUEST, ...)
+		wait_receipt(address)
 		local id <const> = submit(self)
 		session_waiters[session] = id
 		return id
@@ -746,14 +760,19 @@ end
 local function spawn(name, item, ...)
 	assert(type(name) == "string", "Missing service name")
 	local session <const> = next_session()
-	local address <const> = native.start_service(session, {
+	native.allocate_service(session, {
 		name = name,
 		initfunc = init_source,
 		service_path = service_path,
 		args = table.pack(...),
 		lua_path = package.path,
-	}, item and not item.unique, item and item.main_thread)
-	outgoing = true
+	}, item and not item.unique)
+	yield_session(true)
+	local address <const>, err <const> = native.load_service(item and item.main_thread)
+	if not address then
+		yield_session(true) -- Roll back the allocation before reporting the error.
+		error(err, 0)
+	end
 	wait_reply(address, session)
 	return address
 end
@@ -1030,10 +1049,12 @@ local function run()
 	while true do
 		if outgoing then
 			-- Submit the message or sleep(0) reply before running more local work.
+			local pending <const> = outgoing
 			outgoing = false
 			resumed = true
 			local session <const>, receipt <const> = yield_service(ready ~= nil or quitting or idle_handler ~= nil)
-			if session then
+			-- A rejected reply belongs to a remote session, even if its ID matches a local one.
+			if session == pending then
 				local co <const> = session_waiters[session]
 				session_waiters[session] = nil
 				resume_thread(co, nil, receipt)

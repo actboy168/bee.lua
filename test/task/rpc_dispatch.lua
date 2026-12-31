@@ -62,6 +62,10 @@ elseif ... == "server" then
 
     function S.release(id)
         assert(task.wakeup(assert(pending[id])))
+        if id == 0 then
+            -- Keep local work ready while the reply to the exited caller is rejected.
+            task.fork(function() events:push("released") end)
+        end
     end
 
     function S.chain(id, worker, dead)
@@ -253,6 +257,7 @@ local caller <const> = spawn()
 rejected("quit", task.call, caller, "abandon", b)
 task.call(b, "release", 0)
 assert(task.call(b, "ping", 42) == 42)
+assert(select(2, events:pop()) == "released")
 assert(task.call(a, "exhaust", b))
 task.call(b, "quit")
 local ok, event = events:pop()
